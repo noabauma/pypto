@@ -295,6 +295,16 @@ class UnknownType(Type):
             The singleton UnknownType instance
         """
 
+class VoidType(Type):
+    """Known absence of an SSA result, distinct from UnknownType."""
+
+    def __init__(self) -> None:
+        """Create a void type."""
+
+    @staticmethod
+    def get() -> VoidType:
+        """Get the singleton VoidType instance."""
+
 class ScalarType(Type):
     """Scalar type representation."""
 
@@ -630,6 +640,17 @@ class DistributedTensorType(TensorType):
     def __init__(self, shape: Sequence[Expr], dtype: DataType, window_buffer: WindowBuffer) -> None:
         """Create a distributed tensor type bound to a specific WindowBuffer (produced by ``pld.window``)."""
 
+    @overload
+    def __init__(
+        self,
+        shape: Sequence[Expr],
+        dtype: DataType,
+        memref: MemRef | None,
+        tensor_view: TensorView | None,
+        window_buffer: WindowBuffer | None,
+    ) -> None:
+        """Create a distributed tensor type preserving all optional metadata."""
+
 class TileView:
     """Tile view: read-only representation of valid shape, stride, start offset,
     layouts, fractal, pad, and compact mode. Construct with all values; fields cannot be mutated
@@ -814,6 +835,47 @@ class ArrayType(ShapedType):
     def extent(self) -> Expr:
         """Number of elements (always a ConstInt)."""
 
+class BufferType(Type):
+    """Physical descriptor for a final device buffer, without a MemRef or address.
+
+    Physical extents are static positive integers. ``valid_shape`` entries are
+    static nonnegative extents or -1 for a runtime valid extent carried by an op
+    operand. An empty valid shape is normalized to the physical shape.
+    """
+
+    shape: Final[Sequence[int]]
+    dtype: Final[DataType]
+    memory_space: Final[MemorySpace]
+    valid_shape: Final[Sequence[int]]
+    blayout: Final[TileLayout]
+    slayout: Final[TileLayout]
+    fractal: Final[int]
+    pad: Final[PadValue]
+    compact: Final[CompactMode]
+
+    def __init__(
+        self,
+        shape: Sequence[int],
+        dtype: DataType,
+        memory_space: MemorySpace,
+        valid_shape: Sequence[int] = (),
+        blayout: TileLayout = TileLayout.row_major,
+        slayout: TileLayout = TileLayout.none_box,
+        fractal: int = 512,
+        pad: PadValue = PadValue.null,
+        compact: CompactMode = CompactMode.null,
+    ) -> None:
+        """Create a static physical buffer descriptor with explicit memory space."""
+
+class MultiBufferType(Type):
+    """Descriptor for an explicit multi-slot allocation of identical buffers."""
+
+    element_type: Final[BufferType]
+    slot_count: Final[int]
+
+    def __init__(self, element_type: BufferType, slot_count: int) -> None:
+        """Create a multi-buffer descriptor with a positive slot count."""
+
 class TupleType(Type):
     """Tuple type representation (contains multiple types)."""
 
@@ -844,6 +906,15 @@ class CoreType(enum.IntEnum):
 
     VECTOR = ...
     CUBE = ...
+
+class FunctionIRStage(enum.Enum):
+    """Function body representation, independent of its execution context."""
+
+    Functional = ...
+    """Tensor/Tile value semantics (default)."""
+
+    Buffer = ...
+    """Explicit storage handles and destination writes."""
 
 class FunctionType(enum.Enum):
     """Function type classification.
@@ -1382,7 +1453,7 @@ class ConstBool(Expr):
         """Data type of the expression (always DataType.BOOL)."""
 
 class Call(Expr):
-    """Function call expression."""
+    """Function call expression. Expressions in args, attrs, and kwargs must produce a value."""
 
     op: Final[Op]
     """Operation/function."""
@@ -1410,7 +1481,7 @@ class Call(Expr):
           :attr:`arg_directions` shortcut for typed access).
         """
 
-    kwargs: Final[Mapping[str, int | bool | str | float | DataType | MemorySpace | PadValue]]
+    kwargs: Final[Mapping[str, Any]]
     """Keyword arguments (metadata)."""
 
     @overload
@@ -1448,7 +1519,7 @@ class Call(Expr):
         self,
         op: Op,
         args: Sequence[Expr],
-        kwargs: Mapping[str, int | bool | str | float | DataType | MemorySpace | PadValue],
+        kwargs: Mapping[str, object],
         span: Span,
     ) -> None:
         """Create a function call expression with kwargs.
@@ -1466,7 +1537,7 @@ class Call(Expr):
         self,
         op: Op,
         args: Sequence[Expr],
-        kwargs: Mapping[str, int | bool | str | float | DataType | MemorySpace | PadValue],
+        kwargs: Mapping[str, object],
         type: Type,
         span: Span,
     ) -> None:
@@ -1486,7 +1557,7 @@ class Call(Expr):
         self,
         op: Op,
         args: Sequence[Expr],
-        kwargs: Mapping[str, int | bool | str | float | DataType | MemorySpace | PadValue],
+        kwargs: Mapping[str, object],
         attrs: Mapping[str, object] | Sequence[tuple[str, object]] | None,
         type: Type,
         span: Span,
@@ -1519,6 +1590,8 @@ class Submit(Expr):
     ``Tuple[<callee return>..., Scalar[TASK_ID]]`` (or just
     ``Scalar[TASK_ID]`` when the callee has no value return); callers unpack
     as ``out, tid = pl.submit(...)``.
+
+    Expressions in attrs and kwargs must produce a value.
 
     ``deps`` is a first-class field carrying the explicit cross-task
     dependencies passed as ``deps=[tid1, tid2, ...]``.
@@ -1568,7 +1641,7 @@ class Submit(Expr):
     def attrs(self) -> Mapping[str, Any]:
         """Compiler-internal node metadata (see :attr:`Call.attrs`)."""
 
-    kwargs: Final[Mapping[str, int | bool | str | float | DataType | MemorySpace | PadValue]]
+    kwargs: Final[Mapping[str, Any]]
     """Keyword arguments (metadata)."""
 
     @overload
@@ -1597,7 +1670,7 @@ class Submit(Expr):
         op: Op,
         args: Sequence[Expr],
         deps: Sequence[Expr],
-        kwargs: Mapping[str, int | bool | str | float | DataType | MemorySpace | PadValue],
+        kwargs: Mapping[str, object],
         attrs: Mapping[str, object] | Sequence[tuple[str, object]] | None,
         type: Type,
         span: Span,
@@ -2553,10 +2626,10 @@ class CommDomainScopeStmt(ScopeStmt):
     buffers=[CommBufferSpec(...)]) as __comm_d<n>:`` block at the top of the
     host orchestration function, then emits ``body`` inside that block.
 
-    Synthesized by the ``MaterializeCommDomainScopes`` pass; no user DSL surface.
-    The Python printer is
-    transparent over this stmt — reparse + re-run the pass pipeline restores
-    the scope. ``.pto`` binary round-trip is lossless via reflection.
+    Synthesized by the ``MaterializeCommDomainScopes`` pass. The Python printer
+    preserves it with private ``pl._dump.comm_domain(...)`` syntax, including
+    shared window references. Parsing a self-contained printed Program restores
+    the scope directly without rerunning materialization.
     """
 
     devices: Final[list[int]]
@@ -2706,6 +2779,9 @@ class Function(IRNode):
     attrs: Final[dict[str, Any]]
     """Function-level attributes (key-value metadata)."""
 
+    ir_stage: Final[FunctionIRStage]
+    """Function body representation; defaults to Functional."""
+
     requires_runtime_binding: Final[bool]
     """True for an abstract SubWorker (``...`` body) bound at runtime via callbacks."""
 
@@ -2736,6 +2812,7 @@ class Function(IRNode):
         role: Role | None = None,
         attrs: dict[str, Any] | None = None,
         requires_runtime_binding: bool = False,
+        ir_stage: FunctionIRStage = FunctionIRStage.Functional,
     ) -> None:
         """Create a function definition.
 
@@ -2751,6 +2828,7 @@ class Function(IRNode):
             attrs: Function-level attributes dict (default: None)
             requires_runtime_binding: True for an abstract SubWorker (``...``
                 body) whose implementation is bound at runtime (default: False)
+            ir_stage: Function body representation (default: Functional)
         """
 
     def __str__(self) -> str:
@@ -3123,6 +3201,7 @@ def create_op_call(
         Exception: If operator is not registered, is internal-only, or type deduction fails
     """
 
+@overload
 def _create_internal_op_call(
     op_name: str,
     args: Sequence[Expr],
@@ -3152,6 +3231,20 @@ def _create_internal_op_call(
 
     Raises:
         Exception: If operator is not registered or type deduction fails
+    """
+
+@overload
+def _create_internal_op_call(
+    op_name: str,
+    args: Sequence[Expr],
+    kwargs: Mapping[str, int | bool | str | float | DataType | MemorySpace | PadValue],
+    type: Type,
+    span: Span,
+) -> Call:
+    """Create an internal Buffer call with a validated explicit result descriptor.
+
+    Only operators registered with explicit type validation accept this form.
+    The descriptor is stored in the result type; runtime values stay in args.
     """
 
 def set_call_attrs(call: Call, attrs: Mapping[str, object]) -> Call:
@@ -3251,6 +3344,61 @@ def get_op_memory_spec(op_name: str) -> dict[str, Any] | None:
           consumer demand (e.g. `tile.load`, `tile.create`).
         * ``None`` — no resolver registered for this op.
     """
+
+class OpIRStage(enum.Enum):
+    """Representation consumed and produced by an operator."""
+
+    Functional = ...
+    Buffer = ...
+
+class BufferAccess(enum.Enum):
+    """Access to buffer data or descriptor metadata; absence is explicit."""
+
+    None_ = ...
+    Read = ...
+    Write = ...
+    ReadWrite = ...
+
+class BufferResultBehavior(enum.Enum):
+    """Storage ownership of each actual SSA result."""
+
+    None_ = ...
+    Allocate = ...
+    Alias = ...
+    Borrow = ...
+    Value = ...
+
+class BufferArgEffect:
+    """Explicit data and metadata effects of one buffer-stage operand."""
+
+    @property
+    def data(self) -> BufferAccess:
+        """Access to lane data; Write does not imply full coverage."""
+    @property
+    def metadata(self) -> BufferAccess:
+        """Access to descriptor state, including dynamic valid extents."""
+    @property
+    def non_memory(self) -> bool:
+        """Whether the operand contains only non-memory scalar values."""
+
+class BufferResultSpec:
+    """Storage ownership and alias source of one actual SSA result."""
+
+    @property
+    def behavior(self) -> BufferResultBehavior:
+        """The declared ownership behavior."""
+    @property
+    def alias_arg(self) -> int | None:
+        """Source operand for Alias/Borrow, absent for other behaviors."""
+
+def get_op_ir_stage(op_name: str) -> OpIRStage:
+    """Get the operator's typed representation stage."""
+
+def get_op_buffer_arg_effect(op_name: str, arg_index: int) -> BufferArgEffect:
+    """Get declared buffer data/metadata effects; fail on missing classification."""
+
+def get_op_buffer_result_spec(op_name: str, result_index: int = 0) -> BufferResultSpec:
+    """Get one buffer result's ownership; zero-result ops declare None_ at index 0."""
 
 class ArgEffect(enum.Enum):
     """What executing an operator does to the buffer one argument names."""
@@ -3373,7 +3521,8 @@ def get_op_lane_invariant_arg(op_name: str, arg_index: int) -> LaneInvariantArg 
 def get_op_output_arity(op_name: str) -> int:
     """Number of values an operator produces.
 
-    1 for an ordinary operator; N > 1 for a multi-output operator, whose deduced
+    0 for a buffer operator returning ``VoidType``; 1 for an ordinary operator;
+    N > 1 for a multi-output operator, whose deduced
     result is a ``TupleType`` of exactly N elements. Codegen reads the arity from
     here rather than restating it per emitter.
 
@@ -3390,7 +3539,7 @@ def get_op_output_arity(op_name: str) -> int:
 def op_arg_is_workspace(op_name: str, arg_index: int) -> bool:
     """Whether an argument is compiler-supplied scratch rather than a result.
 
-    A multi-output operator may write through an argument only when that
+    A Functional-stage multi-output operator may write through an argument only when that
     argument is declared a workspace; an undeclared written argument is a
     destination tile leaked into the argument list.
 
@@ -3466,6 +3615,7 @@ class IRBuilder:
         role: Role | None = None,
         attrs: dict[str, Any] | None = None,
         requires_runtime_binding: bool = False,
+        ir_stage: FunctionIRStage = FunctionIRStage.Functional,
     ) -> None:
         """Begin building a function.
 
@@ -3477,6 +3627,7 @@ class IRBuilder:
             role: Function role (default: None)
             attrs: Function-level attributes dict (default: None)
             requires_runtime_binding: True for abstract SubWorkers bound at runtime (default: False)
+            ir_stage: Function body representation (default: Functional)
         """
 
     def func_arg(
@@ -3689,11 +3840,20 @@ class IRBuilder:
                 auto dependency tracking. Must be None for other scope kinds.
         """
 
-    def end_scope(self, end_span: Span) -> ScopeStmt:
+    def end_scope(
+        self,
+        end_span: Span,
+        devices: Sequence[int] = (),
+        slots: Sequence[WindowBuffer] = (),
+        attrs: dict[str, Any] | list[tuple[str, Any]] | None = None,
+    ) -> ScopeStmt:
         """End building a scope statement.
 
         Args:
             end_span: Source location for end of scope
+            devices: Device indices for a communication-domain scope.
+            slots: Window allocations for a communication-domain scope.
+            attrs: Additional metadata resolved after body-local definitions.
 
         Returns:
             The built scope statement

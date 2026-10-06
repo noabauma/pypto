@@ -23,6 +23,7 @@ from pypto.backend import BackendType
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tensor as tensor_ops
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.language.parser.diagnostics import InvalidOperationError
 from pypto.pypto_core import DataType, ir
 
 
@@ -121,67 +122,46 @@ class TestOrchestrationMore:
         with pytest.raises(ValueError, match="packed FP4 last-axis offset must be byte-aligned"):
             _generate_orch_code(Fp4OddSliceProgram)
 
-    def test_fp4_reshape_and_view_use_x2_carrier_last_dimension(self):
-        """Both shape-reinterpret paths preserve physical carrier element counts."""
+    def test_fp4_reshape_and_transpose_are_rejected(self):
+        """FP4-family reshape/transpose are unsupported without PackFp4."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend950)
 
-        @pl.program
-        class Fp4ShapeViewProgram:
-            @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self,
-                data: pl.Tensor[[8, 16], pl.FP4],
-            ) -> pl.Tensor[[2, 64], pl.FP4]:
-                reshaped: pl.Tensor[[4, 32], pl.FP4] = pl.reshape(data, [4, 32])
-                viewed: pl.Tensor[[2, 64], pl.FP4] = pl.tensor.view(reshaped, [2, 64])
-                return viewed
+        with pytest.raises(InvalidOperationError, match="tensor.reshape is not supported for FP4"):
 
-        code = _generate_orch_code(Fp4ShapeViewProgram)
-        assert "uint32_t reshaped_shapes[2] = {4, 16};" in code
-        assert "Tensor reshaped = ext_data.reshape(reshaped_shapes, 2);" in code
-        assert "uint32_t viewed_shapes[2] = {2, 32};" in code
-        assert "Tensor viewed = reshaped.reshape(viewed_shapes, 2);" in code
+            @pl.program
+            class Fp4ReshapeProgram:
+                @pl.function(type=pl.FunctionType.Orchestration)
+                def main(
+                    self,
+                    data: pl.Tensor[[8, 16], pl.FP4],
+                ) -> pl.Tensor[[4, 32], pl.FP4]:
+                    return pl.reshape(data, [4, 32])
 
-    def test_fp4_transpose_keeps_packed_axis_fixed(self):
-        """Swapping non-packed axes is representable; moving the packed axis is not."""
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend950)
+        with pytest.raises(InvalidOperationError, match="tensor.transpose is not supported for FP4"):
 
-        @pl.program
-        class Fp4NonPackedTransposeProgram:
-            @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self,
-                data: pl.Tensor[[2, 4, 16], pl.FP4],
-            ) -> pl.Tensor[[4, 2, 16], pl.FP4]:
-                transposed: pl.Tensor[[4, 2, 16], pl.FP4] = pl.transpose(data, axis1=0, axis2=1)
-                return transposed
+            @pl.program
+            class Fp4TransposeProgram:
+                @pl.function(type=pl.FunctionType.Orchestration)
+                def main(
+                    self,
+                    data: pl.Tensor[[2, 4, 16], pl.FP4],
+                ) -> pl.Tensor[[4, 2, 16], pl.FP4]:
+                    return pl.transpose(data, axis1=0, axis2=1)
 
-        code = _generate_orch_code(Fp4NonPackedTransposeProgram)
-        assert "Tensor transposed = ext_data.transpose(0, 1);" in code
-
-        @pl.program
-        class Fp4PackedTransposeProgram:
-            @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self,
-                data: pl.Tensor[[2, 4, 16], pl.FP4],
-            ) -> pl.Tensor[[2, 16, 4], pl.FP4]:
-                transposed: pl.Tensor[[2, 16, 4], pl.FP4] = pl.transpose(data, axis1=1, axis2=2)
-                return transposed
-
-        with pytest.raises(ValueError, match="cannot move the packed FP4 last axis"):
-            _generate_orch_code(Fp4PackedTransposeProgram)
-
-    def test_fp4_view_rejects_layout_flip_across_packed_axis(self):
-        """ND/DN layout flips swap the trailing pair and cannot preserve FP4 packing."""
+    @pytest.mark.parametrize("dtype", [DataType.FP4, DataType.FP4E2M1X2])
+    def test_fp4_view_rejects_layout_flip_across_packed_axis(self, dtype):
+        """ND/DN layout flips are rejected for FP4 family (IR or orch codegen)."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend950)
 
         ib = IRBuilder()
         with ib.function("orch_fp4_view", type=ir.FunctionType.Orchestration) as f:
-            data = f.param("data", ir.TensorType([8, 16], DataType.FP4))
+            data = f.param("data", ir.TensorType([8, 16], dtype))
+            if dtype == DataType.FP4E2M1X2:
+                with pytest.raises(ValueError, match=r"FP4E2M1X2 supports ND layout only"):
+                    ib.let("data_dn", tensor_ops.view(data, layout=ir.TensorLayout.DN))
+                return
             data_dn = ib.let("data_dn", tensor_ops.view(data, layout=ir.TensorLayout.DN))
             f.return_type(data_dn.type)
             ib.return_stmt(data_dn)
@@ -245,13 +225,16 @@ class TestOrchestrationMore:
         # otherwise the test would pass vacuously on a constant size.
         size_decl = re.search(r"gm_pipe_buffer_\w+_ci_shapes\[1\] = \{(.+?)\};", code)
         assert size_decl is not None, code
-        assert "/ 16" in size_decl.group(1), size_decl.group(1)
+        count_decl = re.search(r"int64_t (spmd_core_num\w*) = (.+?);", code)
+        assert count_decl is not None, code
+        assert "/ 16" in count_decl.group(2), code
+        assert count_decl.group(1) in size_decl.group(1), code
 
         # The body-local that sizes the buffer must be declared before the alloc.
         m_decl = re.search(r"int64_t (\w+) = \(int64_t\)orch_args\.tensor\(0\)\.ref\(\)\.shapes\[0\];", code)
         assert m_decl is not None, code
         m_name = m_decl.group(1)
-        assert m_name in size_decl.group(1), (m_name, size_decl.group(1))
+        assert m_name in count_decl.group(2), code
         assert code.index(f"int64_t {m_name} =") < code.index("gm_pipe_buffer"), code
 
     def test_clamped_gm_pipe_buffer_alloc_follows_its_phi(self):
@@ -307,7 +290,10 @@ class TestOrchestrationMore:
         phi_decl = re.search(r"int64_t (\w*m_clamped\w*);", code)
         assert phi_decl is not None, code
         phi_name = phi_decl.group(1)
-        assert phi_name in size_decl.group(1), (phi_name, size_decl.group(1))
+        count_decl = re.search(r"int64_t (spmd_core_num\w*) = (.+?);", code)
+        assert count_decl is not None, code
+        assert phi_name in count_decl.group(2), code
+        assert count_decl.group(1) in size_decl.group(1), code
         assert code.index(f"int64_t {phi_name};") < code.index("gm_pipe_buffer"), code
 
     def test_clamped_tensor_create_alloc_follows_its_phi(self):
@@ -1585,7 +1571,7 @@ class TestOrchestrationMore:
         assert t2_alloc_line > n_line, "t2 alloc must come after n definition"
 
     def test_scalar_taskarg(self):
-        """Scalar params get ChipTaskArgs scalar slots (0-indexed) via from_u64<T>()."""
+        """Scalar params read ChipTaskArgs scalar slots (0-indexed) via scalar<T>()."""
         backend.reset_for_testing()
         backend.set_backend_type(BackendType.Ascend910B)
 
@@ -1621,9 +1607,9 @@ class TestOrchestrationMore:
         # Tensors at orch_args.tensor(0..1), scalars at orch_args.scalar(0..2)
         assert "orch_args.tensor(0).ref()" in code
         assert "orch_args.tensor(1).ref()" in code
-        assert "from_u64<int64_t>(orch_args.scalar(0))" in code
-        assert "from_u64<int32_t>(orch_args.scalar(1))" in code
-        assert "from_u64<float>(orch_args.scalar(2))" in code
+        assert "orch_args.scalar<int64_t>(0)" in code
+        assert "orch_args.scalar<int32_t>(1)" in code
+        assert "orch_args.scalar<float>(2)" in code
         assert ".expected_arg_count = 5," in code
 
     def test_dump_tag_emits_toggle_and_per_task_dump(self):
@@ -2243,6 +2229,58 @@ class TestOrchestrationMore:
         assert "rt_submit_task(mixed_0, params_t0);" in code, code
         # The single-AIV submit would run one lane per block and drop the other.
         assert "rt_submit_aiv_task" not in code, code
+
+
+@pytest.mark.parametrize("dynamic_batch", [False, True])
+def test_nz_entry_restates_shape_before_slice_and_flatten(dynamic_batch):
+    """Runtime views must clamp against blocked extents, including a dynamic batch."""
+    batch = pl.dynamic("NZ_ENTRY_BATCH") if dynamic_batch else 3
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, w: pl.Tensor[[batch, 256, 512], pl.INT8, pl.NZ]) -> pl.Tensor[[256 * 512], pl.INT8]:
+            layer = pl.slice(w, [1, 256, 512], [1, 0, 0])
+            flat = pl.reshape(layer, [256 * 512])
+            return flat
+
+    with passes.PassContext([]):
+        blocked = passes.block_nz_tensor_views()(Before)
+    code = _generate_orch_code(blocked)
+    batch_extent = "ext_w_logical.shapes[0]" if dynamic_batch else "3"
+    assert f"uint32_t ext_w_nz_shapes[5] = {{{batch_extent}, 16, 16, 16, 32}};" in code
+    assert "Tensor ext_w = ext_w_logical.reshape(ext_w_nz_shapes, 5);" in code
+    assert "ext_w.view(" in code
+    assert code.index("ext_w_logical.reshape(") < code.index("ext_w.view(")
+    assert ".reshape(flat_shapes, 1)" in code
+
+
+def test_nz_entry_temporary_names_do_not_collide_with_later_parameters():
+    """NZ temporaries and parameter references share the entry's C++ scope."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            w: pl.Tensor[[3, 256, 512], pl.INT8, pl.NZ],
+            w_logical: pl.Tensor[[256, 512], pl.INT8],
+            w_nz_shapes: pl.Tensor[[256, 512], pl.INT8],
+        ) -> pl.Tensor[[256 * 512], pl.INT8]:
+            layer = pl.slice(w, [1, 256, 512], [1, 0, 0])
+            return pl.reshape(layer, [256 * 512])
+
+    with passes.PassContext([]):
+        blocked = passes.block_nz_tensor_views()(Before)
+    code = _generate_orch_code(blocked)
+    declarations = re.findall(r"\b(?:const Tensor&|Tensor|uint32_t)\s+(ext_\w+)\b", code)
+    assert len(declarations) == len(set(declarations)), code
+    logical = re.search(r"const Tensor& (\w+) = orch_args.tensor\(0\).ref\(\);", code)
+    shapes = re.search(r"uint32_t (\w+)\[5\] = \{3, 16, 16, 16, 32\};", code)
+    assert logical is not None and shapes is not None, code
+    assert f"Tensor ext_w = {logical[1]}.reshape({shapes[1]}, 5);" in code
+    assert "const Tensor& ext_w_logical = orch_args.tensor(1).ref();" in code
+    assert "const Tensor& ext_w_nz_shapes = orch_args.tensor(2).ref();" in code
 
 
 if __name__ == "__main__":

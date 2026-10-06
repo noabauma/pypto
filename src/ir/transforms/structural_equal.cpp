@@ -9,9 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <any>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ios>
 #include <map>
 #include <memory>
@@ -75,6 +78,7 @@ class StructuralEqualImpl {
 
   // Returns bool for structural_equal, throws for assert_structural_equal
   bool operator()(const IRNodePtr& lhs, const IRNodePtr& rhs) {
+    map_window_slots_ = IsA<Program>(lhs) && IsA<Program>(rhs);
     if constexpr (AssertMode) {
       Equal(lhs, rhs);
       return true;  // Only reached if no exception thrown
@@ -280,6 +284,17 @@ class StructuralEqualImpl {
   }
 
   result_type VisitLeafField(const double& lhs, const double& rhs) {
+    // Structural equality is reflexive for NaNs with the same representation.
+    // Keep sign/payload differences observable; ordinary numeric equality
+    // (including signed zero) and std::hash<double> remain compatible.
+    if (std::isnan(lhs) && std::isnan(rhs)) {
+      uint64_t lhs_bits = 0;
+      uint64_t rhs_bits = 0;
+      static_assert(sizeof(lhs_bits) == sizeof(lhs));
+      std::memcpy(&lhs_bits, &lhs, sizeof(lhs_bits));
+      std::memcpy(&rhs_bits, &rhs, sizeof(rhs_bits));
+      if (lhs_bits == rhs_bits) return true;
+    }
     if (lhs != rhs) {
       if constexpr (AssertMode) {
         std::ostringstream msg;
@@ -333,6 +348,19 @@ class StructuralEqualImpl {
         std::ostringstream msg;
         msg << "FunctionType mismatch (" << FunctionTypeToString(lhs) << " != " << FunctionTypeToString(rhs)
             << ")";
+        ThrowMismatch(msg.str(), IRNodePtr(), IRNodePtr(), "", "");
+      }
+      return false;
+    }
+    return true;
+  }
+
+  result_type VisitLeafField(const FunctionIRStage& lhs, const FunctionIRStage& rhs) {
+    if (lhs != rhs) {
+      if constexpr (AssertMode) {
+        std::ostringstream msg;
+        msg << "FunctionIRStage mismatch (" << FunctionIRStageToString(lhs)
+            << " != " << FunctionIRStageToString(rhs) << ")";
         ThrowMismatch(msg.str(), IRNodePtr(), IRNodePtr(), "", "");
       }
       return false;
@@ -903,6 +931,7 @@ class StructuralEqualImpl {
   }
 
   bool enable_auto_mapping_;
+  bool map_window_slots_ = false;
   std::unordered_map<VarPtr, VarPtr> lhs_to_rhs_var_map_;
   std::unordered_map<VarPtr, VarPtr> rhs_to_lhs_var_map_;
   std::vector<std::string> path_;  // Only used in assert mode
@@ -1009,6 +1038,21 @@ bool StructuralEqualImpl<AssertMode>::Equal(const IRNodePtr& lhs, const IRNodePt
   EQUAL_DISPATCH(SpmdScopeStmt)
   EQUAL_DISPATCH(SplitAivScopeStmt)
   EQUAL_DISPATCH(RuntimeScopeStmt)
+  if (auto lhs_scope = As<CommDomainScopeStmt>(lhs); map_window_slots_ && lhs_scope) {
+    auto rhs_scope = std::static_pointer_cast<const CommDomainScopeStmt>(rhs);
+    // A complete Program supplies the window definitions, including unused
+    // slots. Standalone fragments retain the usual free-variable identity rule.
+    bool saved_mapping = enable_auto_mapping_;
+    enable_auto_mapping_ = true;
+    for (size_t i = 0; i < std::min(lhs_scope->slots_.size(), rhs_scope->slots_.size()); ++i) {
+      bool equal = EqualVar(lhs_scope->slots_[i], rhs_scope->slots_[i]);
+      if (!equal) {
+        enable_auto_mapping_ = saved_mapping;
+        return false;
+      }
+    }
+    enable_auto_mapping_ = saved_mapping;
+  }
   EQUAL_DISPATCH(CommDomainScopeStmt)
   EQUAL_DISPATCH(GraphScopeStmt)
   EQUAL_DISPATCH_TRANSPARENT(SeqStmts)
@@ -1285,6 +1329,33 @@ bool StructuralEqualImpl<AssertMode>::EqualType(const TypePtr& lhs, const TypePt
       return false;
     }
     return true;
+  } else if (auto lhs_buffer = As<BufferType>(lhs)) {
+    auto rhs_buffer = As<BufferType>(rhs);
+    INTERNAL_CHECK(rhs_buffer) << "Internal error: BufferType kind mismatch after type-name comparison";
+    const bool equal = lhs_buffer->shape_ == rhs_buffer->shape_ && lhs_buffer->dtype_ == rhs_buffer->dtype_ &&
+                       lhs_buffer->memory_space_ == rhs_buffer->memory_space_ &&
+                       lhs_buffer->valid_shape_ == rhs_buffer->valid_shape_ &&
+                       lhs_buffer->blayout_ == rhs_buffer->blayout_ &&
+                       lhs_buffer->slayout_ == rhs_buffer->slayout_ &&
+                       lhs_buffer->fractal_ == rhs_buffer->fractal_ && lhs_buffer->pad_ == rhs_buffer->pad_ &&
+                       lhs_buffer->compact_ == rhs_buffer->compact_;
+    if constexpr (AssertMode) {
+      if (!equal) {
+        ThrowMismatch("BufferType physical descriptor mismatch", IRNodePtr(), IRNodePtr(), "", "");
+      }
+    }
+    return equal;
+  } else if (auto lhs_multi_buffer = As<MultiBufferType>(lhs)) {
+    auto rhs_multi_buffer = As<MultiBufferType>(rhs);
+    INTERNAL_CHECK(rhs_multi_buffer)
+        << "Internal error: MultiBufferType kind mismatch after type-name comparison";
+    if (lhs_multi_buffer->slot_count_ != rhs_multi_buffer->slot_count_) {
+      if constexpr (AssertMode) {
+        ThrowMismatch("MultiBufferType slot_count mismatch", IRNodePtr(), IRNodePtr(), "", "");
+      }
+      return false;
+    }
+    return EqualType(lhs_multi_buffer->element_type_, rhs_multi_buffer->element_type_);
   } else if (auto lhs_tuple = As<TupleType>(lhs)) {
     auto rhs_tuple = As<TupleType>(rhs);
     if (!rhs_tuple) {
@@ -1330,7 +1401,7 @@ bool StructuralEqualImpl<AssertMode>::EqualType(const TypePtr& lhs, const TypePt
       return false;
     }
     return true;
-  } else if (IsA<MemRefType>(lhs) || IsA<UnknownType>(lhs) || IsA<PtrType>(lhs) ||
+  } else if (IsA<MemRefType>(lhs) || IsA<UnknownType>(lhs) || IsA<VoidType>(lhs) || IsA<PtrType>(lhs) ||
              IsA<WindowBufferType>(lhs) || IsA<CommCtxType>(lhs) || IsA<PrefetchAsyncContextType>(lhs) ||
              IsA<AsyncEventType>(lhs) || IsA<AsyncSessionType>(lhs)) {
     return true;  // Singleton type, both being same type kind is sufficient

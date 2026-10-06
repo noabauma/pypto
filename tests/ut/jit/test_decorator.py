@@ -33,6 +33,7 @@ from pypto.jit.decorator import (
     _extract_call_args_for_dep,
     _extract_local_tensor_metas,
     _extract_tensor_meta,
+    _param_dtypes,
     _resolve_dep_call_metadata,
     _rewrite_jit_error,
     _scan_dep_io,
@@ -66,13 +67,62 @@ class TestJitDecoration:
 
         assert my_kernel.__name__ == "my_kernel"
 
-    def test_torch_fp4_x2_shape_becomes_logical_ir_shape(self):
+    def test_torch_fp32_without_expected_dtype_does_not_crash(self):
+        """Unannotated FP32 must not hit DataType.__eq__(None) via ``in``."""
+        torch = pytest.importorskip("torch")
+        t = torch.empty((4, 8), dtype=torch.float32)
+        meta = _extract_tensor_meta(t)
+        assert meta.dtype == DataType.FP32
+        assert meta.static_shape() == (4, 8)
+
+    def test_torch_index_annotation_accepts_int64_abi(self):
+        """pl.INDEX is semantic; torch carries it as int64 — do not strict-mismatch."""
+        torch = pytest.importorskip("torch")
+        t = torch.empty((4,), dtype=torch.int64)
+        # Even if a caller passes INDEX as expected_dtype, keep torch→INT64 ABI.
+        meta = _extract_tensor_meta(t, expected_dtype=DataType.INDEX)
+        assert meta.dtype == DataType.INT64
+        assert meta.static_shape() == (4,)
+
+    def test_param_dtypes_only_records_fp4_family(self):
+        """_param_dtypes is FP4 dual-path only; INDEX/FP32 annotations are omitted."""
+
+        def kernel(
+            idx: pl.Tensor[[4], pl.INDEX],
+            x: pl.Tensor[[8, 16], pl.FP32],
+            packed: pl.Tensor[[8, 16], pl.FP4E2M1X2],
+            logical: pl.Tensor[[8, 32], pl.FP4],
+        ):
+            return idx, x, packed, logical
+
+        assert _param_dtypes(kernel) == {
+            "packed": DataType.FP4E2M1X2,
+            "logical": DataType.FP4,
+        }
+
+    def test_torch_fp4_x2_default_keeps_carrier_shape(self):
+        """Bare / packed annotation: torch float4 stays FP4E2M1X2 carrier extents."""
         torch = pytest.importorskip("torch")
         fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
         if fp4_dtype is None:
             pytest.skip("torch.float4_e2m1fn_x2 required")
         packed = torch.empty((128, 32), dtype=fp4_dtype)
         meta = _extract_tensor_meta(packed)
+        assert meta.dtype == DataType.FP4E2M1X2
+        assert meta.static_shape() == (128, 32)
+
+        meta_x2 = _extract_tensor_meta(packed, expected_dtype=DataType.FP4E2M1X2)
+        assert meta_x2.dtype == DataType.FP4E2M1X2
+        assert meta_x2.static_shape() == (128, 32)
+
+    def test_torch_fp4_x2_with_logical_fp4_annotation_expands(self):
+        """pl.FP4 annotation restores legacy carrier→nibble expand at the API boundary."""
+        torch = pytest.importorskip("torch")
+        fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        if fp4_dtype is None:
+            pytest.skip("torch.float4_e2m1fn_x2 required")
+        packed = torch.empty((128, 32), dtype=fp4_dtype)
+        meta = _extract_tensor_meta(packed, expected_dtype=DataType.FP4)
         assert meta.dtype == DataType.FP4
         assert meta.static_shape() == (128, 64)
 
@@ -302,8 +352,8 @@ class TestHostDiscoversOrchestrationDep:
 
         a = torch.empty(128, 128)
         c = torch.empty(128, 128)
-        _, _, tensor_meta, scalar_values, scalar_dtypes, per_func_dyn = host_orch._bind_args((a, c), {})
-        contexts = host_orch._build_contexts(tensor_meta, scalar_values, scalar_dtypes, per_func_dyn)
+        _, _, tensor_meta, scalar_dtypes, cx, per_func_dyn = host_orch._bind_args((a, c), {})
+        contexts = host_orch._build_contexts(tensor_meta, scalar_dtypes, cx, per_func_dyn)
         dep_ctx = next(ctx for ctx in contexts if ctx.func_name == "chip_orch")
         assert dep_ctx.auto_scope is False
 
@@ -323,8 +373,8 @@ class TestHostDiscoversOrchestrationDep:
 
         a = torch.empty(128, 128)
         c = torch.empty(128, 128)
-        _, _, tensor_meta, scalar_values, scalar_dtypes, per_func_dyn = entry._bind_args((a, c), {})
-        contexts = entry._build_contexts(tensor_meta, scalar_values, scalar_dtypes, per_func_dyn)
+        _, _, tensor_meta, scalar_dtypes, cx, per_func_dyn = entry._bind_args((a, c), {})
+        contexts = entry._build_contexts(tensor_meta, scalar_dtypes, cx, per_func_dyn)
         dep_ctx = next(ctx for ctx in contexts if ctx.func_name == "inline_fn")
         assert dep_ctx.auto_scope is False
         entry_ctx = next(ctx for ctx in contexts if ctx.func_name == "entry")
@@ -709,9 +759,7 @@ class TestAliasedDepCallName:
             "a": TensorMeta(shape=(64, 64), dtype=DataType.FP32),
             "c": TensorMeta(shape=(64, 64), dtype=DataType.FP32),
         }
-        dep_meta, _, _ = _resolve_dep_call_metadata(
-            dep, entry._func, caller_meta, {}, {}, {}, dep_call_name="kern"
-        )
+        dep_meta, _ = _resolve_dep_call_metadata(dep, entry._func, caller_meta, {}, {}, dep_call_name="kern")
         # Positional call-site mapping, not the name-based fallback: the dep's
         # own parameter names appear nowhere in the caller.
         assert dep_meta["src"].shape == (64, 64)
@@ -722,8 +770,8 @@ class TestAliasedDepCallName:
         entry, _ = self._aliased_entry()
         a = torch.empty(64, 64)
         c = torch.empty(64, 64)
-        _pn, _, tmeta, sv, sd, pfd = entry._bind_args((a, c), {})
-        contexts = entry._build_contexts(tmeta, sv, sd, pfd)
+        _pn, _, tmeta, sd, cx, pfd = entry._bind_args((a, c), {})
+        contexts = entry._build_contexts(tmeta, sd, cx, pfd)
 
         dep_ctx = next(ctx for ctx in contexts if ctx.func_name == "copy_incore")
         assert dep_ctx.tensor_meta["src"].shape == (64, 64)
@@ -738,8 +786,8 @@ class TestAliasedDepCallName:
         entry, _ = self._aliased_entry()
         a = torch.empty(64, 64)
         c = torch.empty(64, 64)
-        _pn, _, tmeta, sv, sd, pfd = entry._bind_args((a, c), {})
-        contexts = entry._build_contexts(tmeta, sv, sd, pfd)
+        _pn, _, tmeta, sd, cx, pfd = entry._bind_args((a, c), {})
+        contexts = entry._build_contexts(tmeta, sd, cx, pfd)
         source = Specializer("_jit_entry", contexts).specialize()
 
         assert "self.copy_incore(a, c)" in source
@@ -768,8 +816,8 @@ class TestAliasedDepCallName:
 
         a = torch.empty(64, 64)
         c = torch.empty(64, 64)
-        _pn, _, tmeta, sv, sd, pfd = entry._bind_args((a, c), {})
-        contexts = entry._build_contexts(tmeta, sv, sd, pfd)
+        _pn, _, tmeta, sd, cx, pfd = entry._bind_args((a, c), {})
+        contexts = entry._build_contexts(tmeta, sd, cx, pfd)
         entry_ctx = next(ctx for ctx in contexts if ctx.func_name == "entry")
         assert entry_ctx.dep_func_names == {"first": "copy_incore", "second": "copy_incore"}
 
@@ -817,8 +865,8 @@ class TestAliasedDepCallName:
 
         a = torch.empty(64, 64)
         c = torch.empty(64, 64)
-        _pn, _, tmeta, sv, sd, pfd = entry._bind_args((a, c), {})
-        contexts = entry._build_contexts(tmeta, sv, sd, pfd)
+        _pn, _, tmeta, sd, cx, pfd = entry._bind_args((a, c), {})
+        contexts = entry._build_contexts(tmeta, sd, cx, pfd)
 
         dep_ctx = next(ctx for ctx in contexts if ctx.func_name == "copy_incore")
         assert dep_ctx.tensor_meta["src"].shape == (64, 64)
@@ -892,8 +940,8 @@ class TestDuplicateDepNames:
         torch = pytest.importorskip("torch")
         a = torch.empty(64, 64)
         c = torch.empty(64, 64)
-        _pn, _, tmeta, sv, sd, pfd = entry._bind_args((a, c), {})
-        return entry._build_contexts(tmeta, sv, sd, pfd)
+        _pn, _, tmeta, sd, cx, pfd = entry._bind_args((a, c), {})
+        return entry._build_contexts(tmeta, sd, cx, pfd)
 
     def test_same_named_deps_get_distinct_generated_names(self):
         contexts = self._contexts_for(self._factory_entry())
@@ -1084,24 +1132,29 @@ class TestAllocateGeneratedNames:
         _f.__name__ = name
         return JITFunction(_f, func_type=func_type, external_core_type=external_core_type)
 
+    @staticmethod
+    def _per_function(entry, deps):
+        """Allocate one name per function — the caller shape used for layouts."""
+        return _allocate_generated_names([(id(f._func), f) for f in [entry, *deps]])
+
     def test_entry_is_named_first(self):
         entry = self._jit_named("k")
         dep = self._jit_named("k")
-        names = _allocate_generated_names(entry, [dep])
+        names = self._per_function(entry, [dep])
         assert names[id(entry._func)] == "k"
         assert names[id(dep._func)] == "k__2"
 
     def test_three_way_clash_counts_up(self):
         entry = self._jit_named("e")
         deps = [self._jit_named("k") for _ in range(3)]
-        names = _allocate_generated_names(entry, deps)
+        names = self._per_function(entry, deps)
         assert [names[id(d._func)] for d in deps] == ["k", "k__2", "k__3"]
 
     def test_suffix_shaped_user_name_does_not_collide(self):
         """A user function literally named ``k__2`` still gets its own slot."""
         entry = self._jit_named("e")
         deps = [self._jit_named("k__2"), self._jit_named("k"), self._jit_named("k")]
-        names = _allocate_generated_names(entry, deps)
+        names = self._per_function(entry, deps)
         generated = [names[id(d._func)] for d in deps]
         assert generated == ["k__2", "k", "k__3"]
         assert len(set(generated)) == len(generated)
@@ -1111,7 +1164,7 @@ class TestAllocateGeneratedNames:
         entry = self._jit_named("e")
         mixed = self._jit_named("k", func_type="extern", external_core_type="mixed")
         plain = self._jit_named("k_aic")
-        names = _allocate_generated_names(entry, [mixed, plain])
+        names = self._per_function(entry, [mixed, plain])
         assert names[id(mixed._func)] == "k"
         assert names[id(plain._func)] == "k_aic__2"
 
@@ -1119,9 +1172,27 @@ class TestAllocateGeneratedNames:
         """A diamond dep appears once in the map, not twice."""
         entry = self._jit_named("e")
         dep = self._jit_named("k")
-        names = _allocate_generated_names(entry, [dep, dep])
+        names = self._per_function(entry, [dep, dep])
         assert names[id(dep._func)] == "k"
         assert len(names) == 2
+
+    def test_two_constexpr_bindings_of_one_function_get_two_names(self):
+        """Keying by ``(function, binding)`` splits one function into two members.
+
+        This is what lets a dep be called at two different ``pl.constexpr``
+        values: each binding is its own generated ``@pl.function``.
+        """
+        entry = self._jit_named("e")
+        dep = self._jit_named("k")
+        names = _allocate_generated_names(
+            [
+                (id(entry._func), entry),
+                ((id(dep._func), (("BLOCK", "16"),)), dep),
+                ((id(dep._func), (("BLOCK", "32"),)), dep),
+            ]
+        )
+        assert names[(id(dep._func), (("BLOCK", "16"),))] == "k"
+        assert names[(id(dep._func), (("BLOCK", "32"),))] == "k__2"
 
 
 class TestMultiFuncIntegration:
@@ -1349,23 +1420,23 @@ def _arity_mismatch_body(x: pl.Tensor) -> pl.Tensor:
 
 
 @jit.inline
-def _mixed_pair_inline(x: pl.Tensor):
+def _mixed_pair_inline(x: pl.Tensor, cfg: pl.Tensor):
     """Inline helper returning one typeable local and one the extractor declines.
 
-    ``pl.reshape`` with a non-static shape is strict on purpose (a reshape's
+    ``pl.reshape`` with a runtime extent is strict on purpose (a reshape's
     dims are constrained by the source's element count), so ``opaque`` has no
     meta on the callee side either.
     """
-    opaque = pl.reshape(x, [2, pl.tensor.dim(x, 1)])
+    opaque = pl.reshape(x, [2, pl.tensor.read(cfg, [0])])
     known = pl.create_tensor([4, 4], dtype=pl.FP16)
     return opaque, known
 
 
-def _mixed_pair_body(x: pl.Tensor) -> pl.Tensor:
+def _mixed_pair_body(x: pl.Tensor, cfg: pl.Tensor) -> pl.Tensor:
     """Plain (undecorated) caller: rebinds a known local through a helper that
     returns one typeable result and one it cannot type."""
     a = pl.create_tensor([16, 8], dtype=pl.FP32)
-    a, b = _mixed_pair_inline(a)
+    a, b = _mixed_pair_inline(a, cfg)
     return b
 
 
@@ -1704,7 +1775,10 @@ class TestSliceAndDepReturnMetadata:
         metadata it carried *before* the call — that shape describes a tensor
         the helper already replaced, and the next dep would silently receive it.
         Clearing it restores the clear ``_build_params`` error."""
-        seed = {"x": TensorMeta(shape=(16, 8), dtype=DataType.FP32)}
+        seed = {
+            "x": TensorMeta(shape=(16, 8), dtype=DataType.FP32),
+            "cfg": TensorMeta(shape=(1,), dtype=DataType.INT64),
+        }
         metas = _extract_local_tensor_metas(_mixed_pair_body, seed_meta=seed)
         # ``b`` still resolves from the callee's own pl.create_tensor ...
         assert metas["b"] == TensorMeta(shape=(4, 4), dtype=DataType.FP16)
@@ -1833,15 +1907,13 @@ class TestSliceAndDepReturnMetadata:
             "src": TensorMeta(shape=(32,), dtype=DataType.FP32),
             "out": TensorMeta(shape=(4, 8), dtype=DataType.FP32),
         }
-        tensor_meta, scalar_values, scalar_dtypes = _resolve_dep_call_metadata(
+        tensor_meta, scalar_dtypes = _resolve_dep_call_metadata(
             _callsite_metadata_kernel,
             caller,
             seed,
             {},
             {},
-            {},
         )
-        assert scalar_values == {}
         assert scalar_dtypes == {}
         return tensor_meta
 
@@ -2154,6 +2226,127 @@ def _window_local_body(data_buf, signal_buf):
     return data, signal
 
 
+# A dtype bound once at module scope, the way one constant selects the element
+# type of a whole kernel variant. INT32 rather than FP32 so a result that merely
+# fell back to a default cannot pass for a resolved one.
+_WINDOW_DTYPE = pl.INT32
+
+
+def _window_dtype_constant_body(buf):
+    """pld.window whose dtype is a module-level constant, not a ``pl.<NAME>``."""
+    win = pld.window(buf, [1, 256], dtype=_WINDOW_DTYPE)
+    return win
+
+
+def _window_dtype_shadowed_body(buf, _WINDOW_DTYPE):
+    """A parameter shadows the module constant, so the name is a runtime local."""
+    win = pld.window(buf, [1, 256], dtype=_WINDOW_DTYPE)
+    return win
+
+
+def _create_tensor_dtype_of_src_body(src):
+    """create_tensor that takes its dtype from another tensor (``src``'s meta is seeded)."""
+    t = pl.create_tensor([4, 8], dtype=src.dtype)
+    return t
+
+
+# Shape and layout constants for the operand-spelling fixtures below.
+_OPERAND_ROWS = 4
+_SHAPE_LIST = [4, 8]
+_SHAPE_TUPLE = (4, 8)
+_FLAT_SHAPE = (32,)
+_NZ_LAYOUT = pl.NZ
+
+
+def _shape_spellings_body(src):
+    """Every spelling of one ``[4, 8]`` shape that the specializer folds to a
+    literal; ``src``'s meta is seeded as ``(4, 8)``."""
+    by_keyword = pl.create_tensor(shape=[4, 8], dtype=pl.FP32)
+    by_list_constant = pl.create_tensor(_SHAPE_LIST, dtype=pl.FP32)
+    by_tuple_constant = pl.create_tensor(_SHAPE_TUPLE, dtype=pl.FP32)
+    by_tuple_literal = pl.create_tensor((4, 8), dtype=pl.FP32)
+    by_src_shape = pl.create_tensor(src.shape, dtype=pl.FP32)
+    rows, cols = src.shape
+    by_unpacked_dims = pl.create_tensor([rows, cols], dtype=pl.FP32)
+    width = src.shape[1]
+    by_indexed_dim = pl.create_tensor([_OPERAND_ROWS, width], dtype=pl.FP32)
+    by_inline_dims = pl.create_tensor([src.shape[0], pl.tensor.dim(src, 1)], dtype=pl.FP32)
+    return (
+        by_keyword,
+        by_list_constant,
+        by_tuple_constant,
+        by_tuple_literal,
+        by_src_shape,
+        by_unpacked_dims,
+        by_indexed_dim,
+        by_inline_dims,
+    )
+
+
+def _shape_constant_views_body(src):
+    """pl.slice / pl.reshape / pld.window with a shape constant or a ``shape=`` keyword."""
+    view = pl.slice(src, _SHAPE_LIST, [0, 0])
+    flat = pl.reshape(input=src, shape=_FLAT_SHAPE)
+    win = pld.window(src, shape=_SHAPE_TUPLE, dtype=pl.INT32)
+    return view, flat, win
+
+
+def _shadowed_rows_body(_OPERAND_ROWS):
+    """A runtime parameter shadows the module-level extent of the same name."""
+    t = pl.create_tensor([_OPERAND_ROWS, 8], dtype=pl.FP32)
+    return t
+
+
+def _rebound_source_body(src):
+    """Dims bound from ``src`` keep their extent after ``src`` itself is rebound."""
+    rows, cols = src.shape
+    width = src.shape[1]
+    src = pl.reshape(src, [rows * cols])
+    t = pl.create_tensor([rows, width], dtype=pl.FP32)
+    return t
+
+
+def _loop_rebinds_dim_body(src):
+    """A loop target reusing a dim's name makes it a runtime value again."""
+    rows, cols = src.shape
+    for rows in pl.range(2):
+        t = pl.create_tensor([rows, cols], dtype=pl.FP32)
+    return t
+
+
+def _constexpr_slice_body(src, shp):
+    view = pl.slice(src, shp, [0, 0])
+    return view
+
+
+def _starred_unpack_body(src):
+    """A starred unpack shifts positions, so ``cols`` names no single dim."""
+    *lead, cols = src.shape
+    t = pl.create_tensor([4, cols], dtype=pl.FP32)
+    return lead, t
+
+
+def _layout_body():
+    nz = pl.create_tensor([16, 16], dtype=pl.FP16, layout=pl.NZ)
+    by_constant = pl.create_tensor([16, 16], dtype=pl.FP16, layout=_NZ_LAYOUT)
+    nd = pl.create_tensor([16, 16], dtype=pl.FP16, layout=pl.TensorLayout.ND)
+    return nz, by_constant, nd
+
+
+def _unresolved_layout_body(layout):
+    t = pl.create_tensor([16, 16], dtype=pl.FP16, layout=layout)
+    return t
+
+
+def _constexpr_sized_body(rows, acc_dtype):
+    """Sized and typed off ``pl.constexpr`` parameters (their binding is passed in)."""
+    t = pl.create_tensor([rows, 8], acc_dtype)
+    return t
+
+
+_SCALAR_DTYPE = pl.INDEX
+
+
 class TestArgRef:
     """Unit tests for ``_arg_ref`` — caller-side reference classification."""
 
@@ -2238,6 +2431,265 @@ class TestWindowLocalMetadata:
         assert "data" not in metas
 
 
+class TestDtypeOperandResolution:
+    """A ``dtype=`` operand is resolved by value, not by its ``pl.<NAME>``
+    spelling, so the inferred meta matches what the specializer folds into the
+    generated source. Before, any other spelling silently dropped the local's
+    meta and the first dep receiving it failed with "missing inferred tensor
+    metadata" — naming that dep, not the line that built the tensor."""
+
+    def test_window_dtype_module_constant(self):
+        metas = _extract_local_tensor_metas(_window_dtype_constant_body, seed_meta={})
+        assert metas["win"] == TensorMeta(shape=(1, 256), dtype=DataType.INT32)
+
+    def test_create_tensor_dtype_closure_constant(self):
+        acc_dtype = pl.BF16
+
+        def body():
+            t = pl.create_tensor([4, 8], dtype=acc_dtype)
+            return t
+
+        metas = _extract_local_tensor_metas(body, seed_meta={})
+        assert metas["t"] == TensorMeta(shape=(4, 8), dtype=DataType.BF16)
+
+    def test_create_tensor_positional_dtype(self):
+        def body():
+            t = pl.create_tensor([4, 8], pl.BF16)
+            return t
+
+        metas = _extract_local_tensor_metas(body, seed_meta={})
+        assert metas["t"] == TensorMeta(shape=(4, 8), dtype=DataType.BF16)
+
+    def test_create_tensor_dtype_of_tracked_tensor(self):
+        seed = {"src": TensorMeta(shape=(16, 16), dtype=DataType.INT8)}
+        metas = _extract_local_tensor_metas(_create_tensor_dtype_of_src_body, seed_meta=seed)
+        assert metas["t"] == TensorMeta(shape=(4, 8), dtype=DataType.INT8)
+
+    def test_local_shadowing_dtype_constant_untracked(self):
+        # The specializer does not fold a name the body binds, so neither may
+        # the walker: the parameter, not the module constant, is what it names.
+        metas = _extract_local_tensor_metas(_window_dtype_shadowed_body, seed_meta={})
+        assert "win" not in metas
+
+    def test_host_window_dtype_constant_reaches_nested_deps(self):
+        """The reported shape end to end: a host driver's window dtype comes
+        from a module constant and must reach the chip orchestrator and the
+        inline helper it calls."""
+
+        @jit.inline
+        def core(x: pl.Tensor[[8, 128], pl.INT32], win: pld.DistributedTensor[[8, 128], pl.INT32]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                win[0:8, 0:128] = pl.add(x[0:8, 0:128], x[0:8, 0:128])
+
+        @jit
+        def chip(
+            x: pl.Tensor[[8, 128], pl.INT32],
+            y: pl.Out[pl.Tensor[[8, 128], pl.INT32]],
+            win: pld.DistributedTensor[[8, 128], pl.INT32],
+        ):
+            core(x, win)
+            with pl.at(level=pl.Level.CORE_GROUP):
+                y[0:8, 0:128] = win[0:8, 0:128]
+            return y
+
+        @jit.host
+        def host(x: pl.Tensor[[2, 8, 128], pl.INT32], y: pl.Out[pl.Tensor[[2, 8, 128], pl.INT32]]):
+            buf = pld.alloc_window_buffer([8, 128], dtype=_WINDOW_DTYPE)
+            for r in pl.range(pld.world_size()):
+                win = pld.window(buf, [8, 128], dtype=_WINDOW_DTYPE)
+                chip(x[r], y[r], win, device=r)
+
+        program = host.specialize()
+        window_type = "win: pld.DistributedTensor[[8, 128], pl.INT32]"
+        assert window_type in program.get_function("core").as_python()
+        assert window_type in program.get_function("chip").as_python()
+
+
+class TestShapeOperandResolution:
+    """A shape operand resolves to the extent the specializer folds it to,
+    whichever spelling names it: by keyword, a list or tuple constant, a tuple
+    literal, ``src.shape`` whole, or dims taken from ``src.shape`` / ``pl.tensor.dim``.
+    Before, all but the positional list literal dropped the local's meta, and
+    a dim taken from ``src.shape`` became a synthesized dynamic dim although
+    the extent was static."""
+
+    def test_every_spelling_resolves_to_the_same_static_shape(self):
+        seed = {"src": TensorMeta(shape=(4, 8), dtype=DataType.FP32)}
+        metas = _extract_local_tensor_metas(_shape_spellings_body, seed_meta=seed)
+        expected = TensorMeta(shape=(4, 8), dtype=DataType.FP32)
+        for name in (
+            "by_keyword",
+            "by_list_constant",
+            "by_tuple_constant",
+            "by_tuple_literal",
+            "by_src_shape",
+            "by_unpacked_dims",
+            "by_indexed_dim",
+            "by_inline_dims",
+        ):
+            assert metas.get(name) == expected, name
+
+    def test_unpacked_dynamic_dim_keeps_its_symbol(self):
+        # A dim taken from ``src.shape`` is that dim — a declared DynDim flows
+        # through by name instead of being replaced by a synthesized symbol.
+        rows = DynDim(name="M", literal="M", static_bound=4)
+        seed = {"src": TensorMeta(shape=(rows, 8), dtype=DataType.FP32)}
+        metas = _extract_local_tensor_metas(_shape_spellings_body, seed_meta=seed)
+        assert metas["by_unpacked_dims"].shape == (rows, 8)
+        assert metas["by_src_shape"].shape == (rows, 8)
+
+    def test_view_ops_accept_shape_constant_and_keywords(self):
+        seed = {"src": TensorMeta(shape=(4, 8), dtype=DataType.FP16)}
+        metas = _extract_local_tensor_metas(_shape_constant_views_body, seed_meta=seed)
+        assert metas["view"] == TensorMeta(shape=(4, 8), dtype=DataType.FP16)
+        assert metas["flat"] == TensorMeta(shape=(32,), dtype=DataType.FP16)
+        assert metas["win"] == TensorMeta(shape=(4, 8), dtype=DataType.INT32)
+
+    def test_local_shadowing_extent_constant_is_runtime(self):
+        metas = _extract_local_tensor_metas(_shadowed_rows_body, seed_meta={})
+        leading = metas["t"].shape[0]
+        assert isinstance(leading, DynDim) and leading.synthesized
+
+    def test_bound_dim_survives_source_rebinding(self):
+        # Resolved when bound, not when used: reshaping ``src`` afterwards must
+        # not turn ``rows`` into the reshaped tensor's leading dim.
+        seed = {"src": TensorMeta(shape=(4, 8), dtype=DataType.FP32)}
+        metas = _extract_local_tensor_metas(_rebound_source_body, seed_meta=seed)
+        assert metas["t"] == TensorMeta(shape=(4, 8), dtype=DataType.FP32)
+
+    def test_loop_target_drops_bound_dim(self):
+        seed = {"src": TensorMeta(shape=(4, 8), dtype=DataType.FP32)}
+        metas = _extract_local_tensor_metas(_loop_rebinds_dim_body, seed_meta=seed)
+        rows, cols = metas["t"].shape
+        assert isinstance(rows, DynDim) and rows.synthesized
+        assert cols == 8
+
+    def test_spellings_reach_dep_static(self):
+        @jit.inline
+        def fill(t: pl.Tensor, x: pl.Tensor[[16, 128], pl.FP32]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                t[0:16, 0:128] = pl.add(x[0:16, 0:128], x[0:16, 0:128])
+
+        @jit
+        def entry(x: pl.Tensor[[16, 128], pl.FP32], y: pl.Out[pl.Tensor[[16, 128], pl.FP32]]):
+            rows, cols = x.shape
+            t = pl.create_tensor([rows, cols], dtype=pl.FP32)
+            fill(t, x)
+            with pl.at(level=pl.Level.CORE_GROUP):
+                y[0:16, 0:128] = t[0:16, 0:128]
+            return y
+
+        fill_source = entry.specialize().get_function("fill").as_python()
+        assert "t: pl.Tensor[[16, 128], pl.FP32]" in fill_source
+
+    def test_starred_unpack_binds_no_dim(self):
+        seed = {"src": TensorMeta(shape=(2, 4, 8), dtype=DataType.FP32)}
+        metas = _extract_local_tensor_metas(_starred_unpack_body, seed_meta=seed)
+        cols = metas["t"].shape[1]
+        assert isinstance(cols, DynDim) and cols.synthesized
+
+
+class TestLayoutOperandResolution:
+    """``pl.create_tensor``'s ``layout`` reaches the local's meta. Before it was
+    ignored, so an NZ local reached a dep declaring no layout as ND, silently."""
+
+    def test_layout_resolved_by_value(self):
+        metas = _extract_local_tensor_metas(_layout_body, seed_meta={})
+        nz = TensorMeta(shape=(16, 16), dtype=DataType.FP16, layout=ir.TensorLayout.NZ)
+        assert metas["nz"] == nz
+        assert metas["by_constant"] == nz
+        # ND is what an omitted layout already means, so it is recorded as none.
+        assert metas["nd"] == TensorMeta(shape=(16, 16), dtype=DataType.FP16)
+
+    def test_unresolved_layout_untracked(self):
+        # Claiming ND for a layout the walker cannot see would mis-declare deps.
+        metas = _extract_local_tensor_metas(_unresolved_layout_body, seed_meta={})
+        assert "t" not in metas
+
+
+class TestConstexprOperandResolution:
+    """A shape or dtype operand naming a ``pl.constexpr`` parameter resolves to
+    the folded value rather than to a synthesized runtime extent."""
+
+    def test_constexpr_binding_folds_into_meta(self):
+        metas = _extract_local_tensor_metas(
+            _constexpr_sized_body, seed_meta={}, constexpr_values={"rows": "16", "acc_dtype": "pl.BF16"}
+        )
+        assert metas["t"] == TensorMeta(shape=(16, 8), dtype=DataType.BF16)
+
+    def test_constexpr_whole_shape_folds_into_slice(self):
+        seed = {"src": TensorMeta(shape=(8, 8), dtype=DataType.FP16)}
+        metas = _extract_local_tensor_metas(
+            _constexpr_slice_body, seed_meta=seed, constexpr_values={"shp": "[4, 8]"}
+        )
+        assert metas["view"] == TensorMeta(shape=(4, 8), dtype=DataType.FP16)
+
+    def test_callee_constexpr_binding_reaches_its_returned_local(self):
+        # ``a`` is allocated inside ``make``, sized off ``make``'s own constexpr;
+        # the descent that reads ``a`` back must see the binding this call gives.
+        @jit.inline
+        def make(x: pl.Tensor[[16, 128], pl.FP32], rows: pl.constexpr):
+            a = pl.create_tensor([rows, 128], dtype=pl.FP32)
+            with pl.at(level=pl.Level.CORE_GROUP):
+                a[0:16, 0:128] = x[0:16, 0:128]
+            return a
+
+        @jit.inline
+        def fill(t: pl.Tensor, x: pl.Tensor[[16, 128], pl.FP32]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                t[0:16, 0:128] = pl.add(x[0:16, 0:128], x[0:16, 0:128])
+
+        @jit
+        def entry(x: pl.Tensor[[16, 128], pl.FP32], y: pl.Out[pl.Tensor[[16, 128], pl.FP32]]):
+            a = make(x, 16)
+            fill(a, x)
+            with pl.at(level=pl.Level.CORE_GROUP):
+                y[0:16, 0:128] = a[0:16, 0:128]
+            return y
+
+        fill_source = entry.specialize().get_function("fill").as_python()
+        assert "t: pl.Tensor[[16, 128], pl.FP32]" in fill_source
+
+    def test_constexpr_sized_local_reaches_dep_static(self):
+        @jit.inline
+        def fill(t: pl.Tensor, x: pl.Tensor[[16, 128], pl.FP32]):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                t[0:16, 0:128] = pl.add(x[0:16, 0:128], x[0:16, 0:128])
+
+        @jit
+        def entry(
+            x: pl.Tensor[[16, 128], pl.FP32],
+            y: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+            rows: pl.constexpr = 16,
+        ):
+            t = pl.create_tensor([rows, 128], dtype=pl.FP32)
+            fill(t, x)
+            with pl.at(level=pl.Level.CORE_GROUP):
+                y[0:16, 0:128] = t[0:16, 0:128]
+            return y
+
+        fill_source = entry.specialize().get_function("fill").as_python()
+        assert "t: pl.Tensor[[16, 128], pl.FP32]" in fill_source
+
+
+def test_scalar_param_dtype_constant_is_rendered_by_value():
+    """``pl.Scalar[<constant>]`` compiles under @pl.jit as it does in @pl.program:
+    the generated module binds only ``pl`` / ``pld``, so the constant's name
+    would be undefined there."""
+
+    @jit
+    def entry(
+        x: pl.Tensor[[16, 128], pl.FP32],
+        y: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+        n: pl.Scalar[_SCALAR_DTYPE],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            y[0:16, 0:128] = x[0:16, 0:128]
+        return y
+
+    assert "n: pl.Scalar[pl.INDEX]" in entry.specialize().as_python()
+
+
 class TestSlicedDispatchMetadata:
     """``_resolve_dep_call_metadata`` must give a per-rank chip orchestrator dep
     the base tensor's meta with the subscripted leading dims removed, and the
@@ -2249,11 +2701,10 @@ class TestSlicedDispatchMetadata:
             "inputs": TensorMeta(shape=(2, 1, 256), dtype=DataType.FP32),
             "outputs": TensorMeta(shape=(2, 1, 256), dtype=DataType.FP32),
         }
-        tensor_meta, _, _ = _resolve_dep_call_metadata(
+        tensor_meta, _ = _resolve_dep_call_metadata(
             _sliced_chip,
             _per_rank_dispatch_body,
             seed,
-            {},
             {},
             {},
             caller_func_type="host",
@@ -2268,11 +2719,10 @@ class TestSlicedDispatchMetadata:
             "inputs": TensorMeta(shape=(2,), dtype=DataType.FP32),
             "outputs": TensorMeta(shape=(2,), dtype=DataType.FP32),
         }
-        tensor_meta, _, _ = _resolve_dep_call_metadata(
+        tensor_meta, _ = _resolve_dep_call_metadata(
             _sliced_chip,
             _per_rank_dispatch_body,
             seed,
-            {},
             {},
             {},
             caller_func_type="host",
@@ -2942,8 +3392,8 @@ class TestVariableRebinding:
                 "x": TensorMeta((128, 128), DataType.FP32),
                 "out": TensorMeta((128, 128), DataType.FP32),
             },
-            scalar_values={},
             scalar_dtypes={},
+            constexpr_values={},
             per_func_dyn={id(kernel._func): {}},
             pl=pl,
         )
@@ -3025,7 +3475,6 @@ class TestCompileKwargForwarding:
                 tensor_shapes={"x": (128, 128)},
                 tensor_dtypes={"x": DataType.FP32},
                 dynamic_dims=set(),
-                scalar_values={},
                 platform="a2a3",
                 strategy=OptimizationStrategy.Default,
                 distributed_config=distributed_config,
@@ -3054,7 +3503,6 @@ class TestCompileKwargForwarding:
                 tensor_shapes={"x": (128, 128)},
                 tensor_dtypes={"x": DataType.FP32},
                 dynamic_dims=set(),
-                scalar_values={},
                 platform="a2a3",
                 strategy=OptimizationStrategy.Default,
                 analyze_auto_scopes_for_deps=enabled,
@@ -3213,8 +3661,8 @@ class TestCompileKwargForwarding:
                 "x": TensorMeta((128, 128), DataType.FP32),
                 "out": TensorMeta((128, 128), DataType.FP32),
             },
-            scalar_values={},
             scalar_dtypes={},
+            constexpr_values={},
             per_func_dyn={id(fwd_kernel._func): {}},
             pl=pl,
             **cfg.compile_kwargs(),
@@ -3230,9 +3678,10 @@ class TestCompileKwargForwarding:
         # compile to a DistributedCompiledProgram and dispatch per-rank.
         assert captured["distributed_config"] is dc
 
-    def test_compile_without_output_dir_allocates_one(self, monkeypatch):
+    def test_compile_without_output_dir_allocates_one(self, monkeypatch, tmp_path):
         """Each JIT compilation owns an automatic directory when none is supplied."""
         ir_compile_mod = importlib.import_module("pypto.ir.compile")
+        monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(tmp_path))
 
         @jit
         def plain_kernel(x: pl.Tensor, out: pl.Out[pl.Tensor]):
@@ -3254,13 +3703,17 @@ class TestCompileKwargForwarding:
                 "x": TensorMeta((128, 128), DataType.FP32),
                 "out": TensorMeta((128, 128), DataType.FP32),
             },
-            scalar_values={},
             scalar_dtypes={},
+            constexpr_values={},
             per_func_dyn={id(plain_kernel._func): {}},
             pl=pl,
         )
         assert set(captured) == {"skip_ptoas", "output_dir"}
-        assert Path(captured["output_dir"]).is_dir()
+        output_dir = Path(captured["output_dir"])
+        assert output_dir.is_dir()
+        # Same helper as ir.compile(): <base>/<program name>_<YYYYmmdd_HHMMSS>_<random>.
+        assert output_dir.parent == tmp_path
+        assert re.fullmatch(r"_jit_plain_kernel_\d{8}_\d{6}_\w+", output_dir.name), output_dir.name
 
 
 # ---------------------------------------------------------------------------
@@ -3313,8 +3766,8 @@ class TestJitSourceProvenance:
                 "x": TensorMeta((128, 128), DataType.FP32),
                 "out": TensorMeta((128, 128), DataType.FP32),
             },
-            scalar_values={},
             scalar_dtypes={},
+            constexpr_values={},
             per_func_dyn={id(_provenance_kernel._func): {}},
             pl=pl,
         )
@@ -3338,8 +3791,8 @@ class TestJitSourceProvenance:
                 "x": TensorMeta((128, 128), DataType.FP32),
                 "out": TensorMeta((128, 128), DataType.FP32),
             },
-            scalar_values={},
             scalar_dtypes={},
+            constexpr_values={},
             per_func_dyn={id(_provenance_kernel._func): {}},
             pl=pl,
         )
@@ -3362,8 +3815,8 @@ class TestClosureConstantFolding:
 
     @staticmethod
     def _specialize(entry, *args) -> str:
-        _pn, _, tmeta, sv, sd, pfd = entry._bind_args(args, {})
-        contexts = entry._build_contexts(tmeta, sv, sd, pfd)
+        _pn, _, tmeta, sd, cx, pfd = entry._bind_args(args, {})
+        contexts = entry._build_contexts(tmeta, sd, cx, pfd)
         return Specializer(f"_jit_{entry.__name__}", contexts).specialize()
 
     @staticmethod
@@ -3613,9 +4066,7 @@ class TestRuntimeSizedLocalExtents:
             "cfg": TensorMeta(shape=(1,), dtype=DataType.INT64),
             "out": TensorMeta(shape=(16, 8), dtype=DataType.FP32),
         }
-        metas, _, _ = _resolve_dep_call_metadata(
-            _synth_dim_kernel, _runtime_create_then_dep, seed, {}, {}, {}
-        )
+        metas, _ = _resolve_dep_call_metadata(_synth_dim_kernel, _runtime_create_then_dep, seed, {}, {})
         dim = self._leading_dim(metas, "t")
         assert isinstance(dim, DynDim)
         assert dim.synthesized
@@ -3631,8 +4082,8 @@ class TestRuntimeSizedLocalExtents:
             "out": TensorMeta(shape=(16, 8), dtype=DataType.FP32),
         }
         dep_dyn_map = {"t": {0: DynDim(name="NR", literal="NR", static_bound=0)}}
-        metas, _, _ = _resolve_dep_call_metadata(
-            _synth_dim_kernel, _runtime_create_then_dep, seed, {}, {}, dep_dyn_map
+        metas, _ = _resolve_dep_call_metadata(
+            _synth_dim_kernel, _runtime_create_then_dep, seed, {}, dep_dyn_map
         )
         dim = self._leading_dim(metas, "t")
         assert isinstance(dim, DynDim)
@@ -3689,8 +4140,8 @@ class TestRuntimeSizedLocalExtents:
             "out": TensorMeta(shape=(16, 8), dtype=DataType.FP32),
         }
         dep_dyn_map = {"t": {0: DynDim(name="NR", literal="NR", static_bound=0)}}
-        metas, _, _ = _resolve_dep_call_metadata(
-            _synth_dim_kernel, _dyn_alias_create_then_dep, seed, {}, {}, dep_dyn_map
+        metas, _ = _resolve_dep_call_metadata(
+            _synth_dim_kernel, _dyn_alias_create_then_dep, seed, {}, dep_dyn_map
         )
         dim = self._leading_dim(metas, "t")
         assert isinstance(dim, DynDim)

@@ -9,7 +9,7 @@ ordinary task inside the caller's own pipeline.
 
 Today it handles `pld.tensor.all_to_all_v` with `core_num=1`.
 
-The HOST rail ([`LowerHostTensorCollectives`](46-lower_host_tensor_collectives.md))
+The HOST rail ([`LowerHostTensorCollectives`](47-lower_host_tensor_collectives.md))
 solves the same problem one level up, and differently: it fans the collective
 out into one `builtin.tensor.*` chip dispatch *per device*. Each such dispatch is
 a whole extra L2 orchestration task whose only job is to submit one AIV kernel,
@@ -28,19 +28,19 @@ L3 -> L2  consume task                             └── consume       (AIV 
 ## Position in the pipeline
 
 ```text
-... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
+... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
 ```
 
 The position is load-bearing. The emitted call must reach
-[`DeriveCallDirections`](41-derive_call_directions.md) and
-[`AutoDeriveTaskDependencies`](42-auto_derive_task_dependencies.md) like any
+[`DeriveCallDirections`](42-derive_call_directions.md) and
+[`AutoDeriveTaskDependencies`](43-auto_derive_task_dependencies.md) like any
 other kernel call: those two passes are what turn the synthesized kernel's
 parameter directions into the TensorMap edges that order
 `compute -> collective -> consume`. Running the rewrite after them would leave
 the collective task unordered.
 
 It also runs before
-[`MaterializeDistTensorCtx`](47-materialize_dist_tensor_ctx.md), which appends
+[`MaterializeDistTensorCtx`](48-materialize_dist_tensor_ctx.md), which appends
 the `CommCtx` arguments the kernel needs (see *ABI* below).
 
 ## Behavior
@@ -59,9 +59,11 @@ the collective becomes:
 
 ```python
 data = self.__builtin_all_to_all_v__fp32(stage, data, signal, counts, recv)
+# INT8 (RFC #2521 A1 canonical payload) synthesizes __builtin_all_to_all_v__int8
+# with builtin_template_vars = "dtype_cpp=int8_t"
 ```
 
-where `__builtin_all_to_all_v__fp32` is a synthesized `FunctionType.AIV`
+where `__builtin_all_to_all_v__{fp32,int8}` is a synthesized `FunctionType.AIV`
 function added to the program:
 
 | Aspect | Value |
@@ -137,7 +139,7 @@ since every operand of one collective belongs to one comm domain.
 | Condition | Diagnostic |
 | --------- | ---------- |
 | `core_num != 1` | rejected — the multi-AIV launch is not implemented yet |
-| `dtype != FP32` | rejected — the same single-dtype support the HOST rail declares |
+| `dtype != FP32 && dtype != INT8` | rejected — FP32 and INT8 are supported (same allowlist as the HOST rail) |
 | collective left in a non-HOST orchestration body | rejected by the pass's own postcondition check |
 
 The residual check runs over every orchestration body except a HOST
@@ -168,8 +170,8 @@ passes earlier, so re-reporting them here would blame the wrong pass.
   expression* as `target`. It does **not** reject two distinct `pld.window()`
   views of one allocation — deduction runs when the Call is built, and
   `DistributedTensorType::window_buffer_` is not bound until
-  [`MaterializeCommDomainScopes`](45-materialize_comm_domain_scopes.md)
-  (pass 45). Whole-allocation distinctness is a **HOST-rail** guarantee:
+  [`MaterializeCommDomainScopes`](46-materialize_comm_domain_scopes.md)
+  (pass 46). Whole-allocation distinctness is a **HOST-rail** guarantee:
   `LowerHostTensorCollectives` resolves each operand back to its `WindowBuffer`
   within the same `host_orch` body and runs `CheckPairwiseDistinctWindows` over
   all five. This rail — like the InCore composite rail — sees the operands as
@@ -185,8 +187,8 @@ passes earlier, so re-reporting them here would blame the wrong pass.
   bound to different domains would address the wrong remote windows. The HOST
   rail enforces the equivalent through `FindScopeForBuffers`, which sees the
   window buffers directly. This rail cannot: a comm domain has no IR
-  representation until `MaterializeCommDomainScopes` (pass 45) and
-  `MaterializeDistTensorCtx` (pass 47), both of which run *after* this pass, and
+  representation until `MaterializeCommDomainScopes` (pass 46) and
+  `MaterializeDistTensorCtx` (pass 48), both of which run *after* this pass, and
   by then the collective's operands are the enclosing pipeline's parameters —
   relating them back to the host windows that bind them needs interprocedural
   tracing that does not exist today. Comparing the appended `CommCtx` arguments
@@ -197,7 +199,9 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` — lowered shape,
   synthesized signature and directions, template attrs, variant sharing,
-  InCore pass-through, `core_num > 1` rejection.
+  InCore pass-through, `core_num > 1` rejection, INT8 variant.
+- `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` —
+  HOST and CHIP rails render a byte-identical kernel for FP32 and INT8.
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` — the composite rail
   defers a CHIP-orchestration collective to this pass and rejects
   `core_num != 1` in an InCore body.

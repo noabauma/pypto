@@ -5489,10 +5489,18 @@ class TestL0CrossShapeReuse:
         assert physical["small_r0"].byte_offset_.value == 0
         assert isinstance(physical["small_r1"].byte_offset_, ir.ConstInt)
         assert physical["small_r1"].byte_offset_.value == 32768
-        # Pure tile.slice addresses deliberately collapse to the bare base here;
-        # PTO derives the runtime window from the placed source tile below.
-        assert isinstance(physical["small_r1_view"].byte_offset_, ir.ConstInt)
-        assert physical["small_r1_view"].byte_offset_.value == 0
+        # The view keeps its symbolic row offset: the placed address is its original
+        # relative offset displaced by the root's 32 KiB rebase (buffer base 0).
+        placed_displacement = Analyzer().simplify(
+            ir.Sub(
+                physical["small_r1_view"].byte_offset_,
+                before_view.byte_offset_,
+                DataType.INDEX,
+                ir.Span.unknown(),
+            )
+        )
+        assert isinstance(placed_displacement, ir.ConstInt)
+        assert placed_displacement.value == 32768
 
         mlir = codegen.PTOCodegen().generate(allocated)
         small_r1_alloc = next(
@@ -6343,13 +6351,18 @@ class TestForbidOutputAlias:
                 out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 t0: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(a, [0, 0], [16, 16])
-                dead: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.add(t0, t0)
                 src: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(b, [0, 0], [16, 16])
-                mask: pl.Tile[[16, 32], pl.UINT8, pl.MemorySpace.Vec] = pl.cmps(dead, 0.0, cmp_type=4)
+                mask: pl.Tile[[16, 32], pl.UINT8, pl.MemorySpace.Vec] = pl.cmps(t0, 0.0, cmp_type=4)
                 tmp: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(tmp_in, [0, 0], [16, 16])
                 dst: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.sels(mask, src, tmp, -1.0)
+                # Keep t0 and src live past the sels: this test is about which
+                # buffer `dst` may JOIN, so no earlier buffer may fall dead and
+                # offer itself first. A dead one here would also hand `tmp` a
+                # buffer a preceding op still reads, which the A2/A3 TSELS
+                # scratch guard forbids (see test_sels_scratch_* below).
                 keep_src_live: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.add(src, dst)
-                res: pl.Tensor[[16, 16], pl.FP32] = pl.store(keep_src_live, [0, 0], out)
+                keep_t0_live: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.add(t0, keep_src_live)
+                res: pl.Tensor[[16, 16], pl.FP32] = pl.store(keep_t0_live, [0, 0], out)
                 return res
 
         backend.reset_for_testing()
@@ -6365,6 +6378,163 @@ class TestForbidOutputAlias:
         assert bases["dst"] == bases["tmp"]
         assert bases["dst"] != bases["src"]
         assert bases["dst"] != bases["mask"]
+
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910B, BackendType.Ascend950])
+    def test_written_workspace_does_not_inherit_a_buffer_a_preceding_op_reads(self, backend_type):
+        """A workspace the intrinsic writes itself may not recycle a buffer.
+
+        `tile.sels` declares its `tmp` a written workspace: A2/A3's TSELS opens
+        with ``*scalarPtr = scalar`` into it -- a one-element store issued on
+        the SCALAR pipe and ordered forward only by
+        ``PtoSetWaitFlag<PIPE_S, PIPE_V>``. Nothing retires an earlier VECTOR
+        reader of that buffer first, so letting the workspace inherit `dead`'s
+        storage lets the store land before ``pl.cmps`` has read element 0,
+        silently corrupting it.
+
+        The guard is registry-driven, not backend-gated: PyPTO cannot know
+        which pipe a given intrinsic writes a workspace from, so every declared
+        one is isolated. A5's TSELS happens to leave `tmp` untouched (it dups
+        the scalar into a vector register), and paying a 512-byte buffer there
+        is the price of not encoding per-intrinsic pipe knowledge in the pass.
+        """
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                a: pl.Tensor[[16, 16], pl.FP32],
+                b: pl.Tensor[[16, 16], pl.FP32],
+                tmp_in: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                dead: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(a, [0, 0], [16, 16])
+                src: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(b, [0, 0], [16, 16])
+                # `dead` dies here, one statement before the scratch is created.
+                mask: pl.Tile[[16, 32], pl.UINT8, pl.MemorySpace.Vec] = pl.cmps(dead, 0.0, cmp_type=4)
+                tmp: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(tmp_in, [0, 0], [16, 16])
+                dst: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.sels(mask, src, tmp, -1.0)
+                res: pl.Tensor[[16, 16], pl.FP32] = pl.store(dst, [0, 0], out)
+                return res
+
+        backend.reset_for_testing()
+        backend.set_backend_type(backend_type)
+        try:
+            After = _run_pipeline(Before)
+        finally:
+            backend.reset_for_testing()
+
+        bases = _collect_tile_memref_bases(After)
+        for name in ("dead", "tmp"):
+            assert name in bases, f"Expected {name} in After IR; got bases: {bases}"
+        assert bases["tmp"] != bases["dead"], (
+            "a written workspace must not inherit the buffer of a value the preceding cmps "
+            f"still reads, but both landed on {bases['tmp']} (backend {backend_type})"
+        )
+
+    def test_loop_carried_written_workspace_is_still_isolated(self):
+        """Var identity alone misses this; the guard keys on the MemRef base.
+
+        A lifetime interval is keyed on ONE representative of its sharing group,
+        and an `IterArg` never gets an interval of its own -- its carry chain
+        (init value, IterArg, yield value) is fused onto a single MemRef base by
+        MaterializeSemanticAliases. The `tile.sels` here sees the carry's
+        `IterArg`, so a Var-pointer lookup matches no interval and the guard
+        would silently not fire, letting the carry's storage stay on `dead`'s
+        buffer -- which the `cmps` right before it still reads.
+
+        The dead value and the carry's init must both sit BEFORE the loop: the
+        carry's storage is established at its init value, so a value dying
+        inside the body can never be inherited by it.
+        """
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                a: pl.Tensor[[16, 16], pl.FP32],
+                b: pl.Tensor[[16, 16], pl.FP32],
+                tmp_in: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                dead: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(a, [0, 0], [16, 16])
+                src: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(b, [0, 0], [16, 16])
+                # `dead` dies here, one statement before the carry's init value.
+                mask: pl.Tile[[16, 32], pl.UINT8, pl.MemorySpace.Vec] = pl.cmps(dead, 0.0, cmp_type=4)
+                tmp0: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(tmp_in, [0, 0], [16, 16])
+                for _, (carry_tmp,) in pl.range(2, init_values=(tmp0,)):
+                    got: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.sels(mask, src, carry_tmp, -1.0)
+                    next_tmp = pl.yield_(got)
+                res: pl.Tensor[[16, 16], pl.FP32] = pl.store(next_tmp, [0, 0], out)
+                return res
+
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910B)
+        try:
+            After = _run_pipeline(Before)
+        finally:
+            backend.reset_for_testing()
+
+        bases = _collect_tile_memref_bases(After)
+        for name in ("dead", "tmp0"):
+            assert name in bases, f"Expected {name} in After IR; got bases: {bases}"
+        assert bases["tmp0"] != bases["dead"], (
+            "a loop-carried written workspace must not inherit the buffer of a value the "
+            f"preceding cmps still reads, but both landed on {bases['tmp0']}"
+        )
+
+    def test_written_workspace_in_a_loop_takes_an_exclusive_buffer(self):
+        """Across a back edge the directional argument collapses.
+
+        The straight-line rule lets a LATER value join a workspace's buffer,
+        because by then the workspace has retired. Inside a loop that stops
+        holding: iteration i+1 re-writes the workspace from the SCALAR pipe
+        while iteration i's vector reads of a co-resident value -- here the
+        TSELS `dst` and the `add` that consumes it -- can still be in flight.
+        Lifetime order within one iteration proves nothing about the next, so a
+        looping workspace takes an exclusive buffer in both directions.
+        """
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                a: pl.Tensor[[16, 16], pl.FP32],
+                b: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                src: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(b, [0, 0], [16, 16])
+                acc0: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(a, [0, 0], [16, 16])
+                for _i, (acc,) in pl.range(4, init_values=(acc0,)):
+                    tmp: pl.Tile[[1, 16], pl.FP32, pl.MemorySpace.Vec] = pl.tile.create(
+                        [1, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
+                    )
+                    mask: pl.Tile[[16, 32], pl.UINT8, pl.MemorySpace.Vec] = pl.cmps(acc, 0.0, cmp_type=4)
+                    dst: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.sels(mask, src, tmp, -1.0)
+                    # Reads dst on the vector pipe, so it can still be in flight
+                    # when the next iteration's TSELS stages its scalar.
+                    used: pl.Tile[[16, 16], pl.FP32, pl.MemorySpace.Vec] = pl.add(dst, dst)
+                    nxt = pl.yield_(used)
+                res: pl.Tensor[[16, 16], pl.FP32] = pl.store(nxt, [0, 0], out)
+                return res
+
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend910B)
+        try:
+            After = _run_pipeline(Before)
+        finally:
+            backend.reset_for_testing()
+
+        bases = _collect_tile_memref_bases(After)
+        for name in ("tmp", "dst", "used", "src", "mask"):
+            assert name in bases, f"Expected {name} in After IR; got bases: {bases}"
+        for other in ("dst", "used", "src", "mask"):
+            assert bases["tmp"] != bases[other], (
+                "a workspace written inside a loop must not share its buffer with anything, but "
+                f"tmp and {other} both landed on {bases['tmp']}"
+            )
 
     def test_prelu_output_does_not_alias_any_input(self):
         """A2/A3 TPRELU reads src, slope, and tmp while writing dst."""
@@ -7810,6 +7980,75 @@ class TestCapacityGatedReuse:
 
         with pytest.raises(ValueError, match=r"Right buffer usage \(131072 bytes\).*\(65536 bytes\)"):
             passes.allocate_memory_addr()(after)
+
+
+class TestChainedInPlaceIfPhis:
+    """An in-place producer must never be anchored onto an unsettled `if` phi.
+
+    An `scf.if` return_var is not a tracked def in the reuse analysis, so it still
+    carries its pre-reuse buffer when the pre-YieldFixup identity-copy
+    normalization runs. Re-anchoring an in-place producer onto that stale buffer
+    pins it to storage YieldFixup is about to abandon, which then reconciles the
+    sibling arm with a same-space `tile.move` no target can lower, and leaves the
+    phi buffer unwritten on the taken arm.
+    """
+
+    def test_chained_conditional_gather_row_shares_one_l1_buffer(self, ascend_backend):
+        """Two chained `if`s over one in-place `gather_row` keep a single L1 buffer.
+
+        A dynamic `pl.pipeline` trip count makes LowerPipelineLoops peel a remainder
+        epilogue onto its own buffer, which is what gives MemoryReuse a retarget to
+        make; `pl.unroll(2)` around the `if` is what chains two phis over the same
+        tile. Both are required to reach the bug.
+        """
+
+        @pl.program
+        class ChainedGather:
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                pool: pl.Tensor[[4096, 128], pl.INT8],
+                q: pl.Tensor[[32, 128], pl.INT8],
+                limits: pl.Tensor[[2], pl.INT32],
+                out: pl.Out[pl.Tensor[[4, 64, 32], pl.INT32]],
+            ) -> pl.Tensor[[4, 64, 32], pl.INT32]:
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pages = pl.cast(pl.read(limits, [0]), pl.INDEX)
+                    groups = pl.cast(pl.read(limits, [1]), pl.INDEX)
+                    for group in pl.pipeline(0, groups, stage=2):
+                        kv = pl.create_l1([64, 128], pl.INT8)
+                        for slot in pl.unroll(2):
+                            page = group * 2 + slot
+                            if page < pages:
+                                row = pl.cast(page * 32, pl.INDEX)
+                                kv = pl.gather_row(kv, pool, [slot * 32, 0], [row, 0], [32, 128])
+                        score = pl.matmul(kv, q, out_dtype=pl.INT32, b_trans=True)
+                        out = pl.assemble(out, score, [group, 0, 0])
+                return out
+
+        lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(ChainedGather)
+        aic_functions = [
+            function for function in lowered.functions.values() if function.func_type == ir.FunctionType.AIC
+        ]
+        assert len(aic_functions) == 1
+
+        body = aic_functions[0].as_python()
+        # A Mat -> Mat tile.move has no legal `pto.tmov` address-space pair; the phi
+        # must resolve in place instead.
+        assert not any(
+            "pl.tile.move(" in line and "target_memory=pl.Mem.Mat" in line for line in body.splitlines()
+        ), f"MemoryReuse emitted an unlowerable Mat->Mat tile.move:\n{body}"
+
+        # Every gather in one epilogue/steady-state copy, and the phi feeding the
+        # matmul, must name one L1 allocation — otherwise the taken arm writes a
+        # buffer the matmul never reads.
+        pto = codegen.PTOCodegen().generate(
+            ir.Program([aic_functions[0]], aic_functions[0].name, lowered.span),
+            emit_tile_addr=True,
+        )
+        assert not re.search(r"pto\.tmov ins\([^)]*loc=mat[^)]*\) outs\([^)]*loc=mat[^)]*\)", pto), (
+            f"codegen emitted a same-space Mat->Mat pto.tmov:\n{pto}"
+        )
 
 
 if __name__ == "__main__":

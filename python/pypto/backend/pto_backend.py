@@ -45,6 +45,8 @@ from pypto._function_attrs import (
     EXTERNAL_SOURCE_ATTR,
 )
 from pypto.backend._ptoas_locate import PTOAS_RELATIVE_PATHS as _PTOAS_RELATIVE_PATHS
+from pypto.backend._ptoas_locate import PTOAS_RELEASES_URL as _PTOAS_RELEASES_URL
+from pypto.backend._ptoas_locate import check_ptoas_version as _check_ptoas_version
 from pypto.backend._ptoas_locate import find_ptoas_binary as _find_ptoas_binary
 from pypto.backend._ptoas_preprocess import preprocess_ptoas_output as _preprocess_ptoas_output
 from pypto.compile_profiling import CompileProfiler, StageRecord
@@ -55,8 +57,6 @@ from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core import passes as _passes
 
 logger = logging.getLogger(__name__)
-
-_PTOAS_RELEASE_URL = "https://github.com/zhangstevenunity/PTOAS/releases"
 
 _EMIT_SOURCE_LOC_ENV = "PYPTO_EMIT_PTO_LOC"
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
@@ -208,7 +208,7 @@ def _run_ptoas(
 
     Raises:
         FileNotFoundError: If the ptoas binary cannot be found
-        RuntimeError: If ptoas compilation fails
+        RuntimeError: If ptoas is older than the pinned minimum, or compilation fails
     """
     ptoas_bin = _find_ptoas_binary()
     if ptoas_bin is None:
@@ -221,8 +221,9 @@ def _run_ptoas(
             )
         raise FileNotFoundError(
             "ptoas binary not found. Set PTOAS_ROOT to the extracted release directory, "
-            f"or add ptoas to your PATH.\nDownload from: {_PTOAS_RELEASE_URL}"
+            f"or add ptoas to your PATH.\nDownload from: {_PTOAS_RELEASES_URL}"
         )
+    _check_ptoas_version(ptoas_bin)
 
     cmd = [ptoas_bin, pto_path, "-o", output_path]
     if ptoas_flags:
@@ -704,17 +705,24 @@ def _get_fixed_subblock_id(func: _ir_core.Function) -> int | None:
 
 
 # Op-name sets for SPMD identity detection. Detection must stay in lockstep
-# with the C++ MemRefCollectorVisitor (src/codegen/pto/pto_codegen.cpp), which
-# decides which synthetic params to append to the func.func signature — a
+# with the functional collector and Buffer preflight in PTOCodegen, which
+# decide which synthetic params to append to the func.func signature — a
 # mismatch would desync the wrapper's forwarded call args from the callee
 # signature.
 # Routing each literal through get_op validates it at import (a typo raises), then
 # we keep the canonical names: ops are matched by name, not identity, because IR
 # reaching codegen may carry Op instances built outside the registry.
 _SPMD_BLOCK_OPS = frozenset(
-    {_ir_core.get_op("tile.get_block_idx").name, _ir_core.get_op("tile.get_block_num").name}
+    {
+        _ir_core.get_op("tile.get_block_idx").name,
+        _ir_core.get_op("tile.get_block_num").name,
+        _ir_core.get_op("buffer.get_block_idx").name,
+        _ir_core.get_op("buffer.get_block_num").name,
+    }
 )
-_SUBBLOCK_OPS = frozenset({_ir_core.get_op("tile.get_subblock_idx").name})
+_SUBBLOCK_OPS = frozenset(
+    {_ir_core.get_op("tile.get_subblock_idx").name, _ir_core.get_op("buffer.get_subblock_idx").name}
+)
 _AIV_FIFO_ENDPOINT_OPS = frozenset(
     {
         _ir_core.get_op("tile.tpop_from_aic").name,
@@ -723,6 +731,7 @@ _AIV_FIFO_ENDPOINT_OPS = frozenset(
 )
 _SDMA_WORKSPACE_OPS = frozenset({_ir_core.get_op("prefetch.make_context").name})
 _DEFERRED_COMPLETION_OPS = frozenset({_ir_core.get_op("pld.system.defer_wait").name})
+_TILE_LOAD_OP = _ir_core.get_op("tile.load").name
 
 # The two ops PTOCodegen wraps in TraCR marker pairs. Kept in step with
 # `EmitTracrCommMarkSet` call sites in src/backend/common/pto_ops_distributed.cpp:
@@ -784,6 +793,39 @@ def _uses_deferred_completion(func: _ir_core.Function) -> bool:
 def _uses_tracr_comm_markers(func: _ir_core.Function) -> bool:
     """Return whether this kernel's prologue must define the TraCR marker entry points."""
     return _function_uses_ops(func, _TRACR_COMM_OPS)
+
+def _uses_l2_cache_offset(func: _ir_core.Function) -> bool:
+    """Return whether the wrapper must forward the device L2 no-cache alias offset.
+
+    True when the function contains a ``tile.load`` that declared
+    ``CachePolicy.BYPASS`` and the target reaches the uncached mapping through
+    an address alias — a2a3 only. Mirrors the C++ condition in
+    ``PTOCodegen``'s signature emission (``MemRefCollectorVisitor::
+    UsesL2BypassLoad`` gated on ``GetPtoTargetArch()``), because the wrapper's
+    forwarded call args must match the callee signature exactly.
+    """
+
+    if _backend_core.get_handler().get_pto_target_arch() != "a2a3":
+        return False
+
+    class _BypassLoadFinder(_ir_core.IRVisitor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.found = False
+
+        def visit_call(self, op: _ir_core.Call) -> None:
+            if self.found:
+                return
+            ir_op = getattr(op, "op", None)
+            if isinstance(ir_op, _ir_core.Op) and ir_op.name == _TILE_LOAD_OP:
+                if int(op.kwargs.get("cache", 0)) == int(_ir_core.CachePolicy.BYPASS):
+                    self.found = True
+                    return
+            super().visit_call(op)
+
+    finder = _BypassLoadFinder()
+    finder.visit_stmt(func.body)
+    return finder.found
 
 
 def _requires_dual_aiv_dispatch(func: _ir_core.Function) -> bool:
@@ -1002,6 +1044,7 @@ def _generate_kernel_header(
     uses_spmd: bool | None = None,
     uses_subblock: bool | None = None,
     uses_sdma: bool | None = None,
+    uses_l2_cache_offset: bool | None = None,
     uses_deferred_completion: bool | None = None,
     uses_tracr_comm_markers: bool | None = None,
 ) -> str:
@@ -1030,11 +1073,13 @@ def _generate_kernel_header(
         uses_subblock = _uses_dynamic_subblock_id(func)
     if uses_sdma is None:
         uses_sdma = _uses_sdma_workspace(func)
+    if uses_l2_cache_offset is None:
+        uses_l2_cache_offset = _uses_l2_cache_offset(func)
     if uses_deferred_completion is None:
         uses_deferred_completion = _uses_deferred_completion(func)
     if uses_tracr_comm_markers is None:
         uses_tracr_comm_markers = _uses_tracr_comm_markers(func)
-    needs_intrinsic = uses_spmd or uses_subblock or uses_sdma
+    needs_intrinsic = uses_spmd or uses_subblock or uses_sdma or uses_l2_cache_offset
     spmd_override = '#include "intrinsic.h"\n' if needs_intrinsic else ""
     deferred_completion_include = _DEFERRED_COMPLETION_INCLUDE if uses_deferred_completion else ""
     tracr_marker_include = _TRACR_MARKER_INCLUDE if uses_tracr_comm_markers else ""
@@ -1066,6 +1111,7 @@ def _generate_kernel_wrapper(
     uses_spmd = group_uses_spmd or func_uses_spmd
     func_uses_subblock = _uses_dynamic_subblock_id(func)
     func_uses_sdma = _uses_sdma_workspace(func)
+    func_uses_l2_cache_offset = _uses_l2_cache_offset(func)
     func_uses_deferred_completion = _uses_deferred_completion(func)
     if uses_tracr_comm_markers is None:
         uses_tracr_comm_markers = _uses_tracr_comm_markers(func)
@@ -1078,6 +1124,7 @@ def _generate_kernel_wrapper(
         uses_subblock=wrapper_uses_subblock,
         uses_sdma=func_uses_sdma,
         uses_tracr_comm_markers=uses_tracr_comm_markers,
+        uses_l2_cache_offset=func_uses_l2_cache_offset,
         uses_deferred_completion=func_uses_deferred_completion,
     )
     tracr_marker_entry_setup = _TRACR_MARKER_ENTRY_SETUP if uses_tracr_comm_markers else ""
@@ -1131,15 +1178,30 @@ def _generate_kernel_wrapper(
             "get_dma_workspace(args, DMA_WORKSPACE_SDMA));\n\n"
         )
 
+    # The A2/A3 driver maps every GM page twice, and a load against the uncached
+    # alias does not allocate in L2. The distance between the two mappings is a
+    # per-device value the runtime carries in the dispatch payload, so read it
+    # once here rather than per load: it cannot change during the dispatch, and
+    # a per-load read would go back through GM for a constant. Zero means the
+    # device exposes no alias, which leaves every bypassing load ordinary.
+    l2_cache_offset_setup = ""
+    if func_uses_l2_cache_offset:
+        l2_cache_offset_setup = (
+            "    // Read the device L2 no-cache alias offset from runtime dispatch payload\n"
+            "    uint64_t __pypto_l2_cache_offset = get_l2_cache_offset(args);\n\n"
+        )
+
     # PTOCodegen appends raw dispatch args for deferred completion after
-    # user-derived arguments, then the SDMA workspace and synthetic i32
-    # identity params in canonical order (block_idx, block_num, subblock_idx).
-    # Mirror that exact order here.
+    # user-derived arguments, then the SDMA workspace, the device L2 no-cache
+    # alias offset, and the synthetic i32 identity params in canonical order
+    # (block_idx, block_num, subblock_idx). Mirror that exact order here.
     call_args_list = list(var_names)
     if func_uses_deferred_completion:
         call_args_list.append("args")
     if func_uses_sdma:
         call_args_list.append("__pypto_sdma_workspace")
+    if func_uses_l2_cache_offset:
+        call_args_list.append("__pypto_l2_cache_offset")
     if func_uses_spmd:
         call_args_list = call_args_list + ["__pypto_spmd_block_idx", "__pypto_spmd_block_num"]
     if wrapper_uses_subblock:
@@ -1160,6 +1222,7 @@ def _generate_kernel_wrapper(
         f"{subblock_arg_setup}"
         f"{unpacking_code}\n"
         f"{sdma_setup}"
+        f"{l2_cache_offset_setup}"
         f"    // Forward to ptoas-generated function\n"
         f"    {func.name}({call_args});\n"
         "}\n"

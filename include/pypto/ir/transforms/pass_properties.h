@@ -60,7 +60,7 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
     .required = {IRProperty::CommDomainScopesMaterialized},
     .produced = {IRProperty::CommDomainScopesMaterialized}};
 
-// -- LowerL2TensorCollectives pass (runs immediately before DeriveCallDirections)
+// -- LowerL2TensorCollectives pass (runs before DeriveCallDirections)
 //    Rewrites a managed collective written in a CHIP/L2 orchestration body into a
 //    call to a synthesized AIV kernel backed by the builtin template source. It
 //    must run before DeriveCallDirections / AutoDeriveTaskDependencies so the
@@ -71,6 +71,17 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
 //    the synthesized function returns its InOut `target` parameter through an
 //    explicit ReturnStmt, so no property is required, produced or invalidated.
 inline const PassProperties kLowerL2TensorCollectivesProperties{};
+
+// Rebuild control flow before direction/dependency/runtime-scope analysis.
+// ReturnParamsExplicit supplies the unambiguous return-slot -> parameter map.
+// InitMemRef has already invalidated whole-program SSAForm. This pass verifies
+// SSA locally for the Orchestration functions it rewrites, without claiming to
+// reestablish SSA for untouched device functions.
+inline const PassProperties kLegalizeSpmdLaunchesProperties{
+    .required = {IRProperty::NoNestedCalls, IRProperty::ReturnParamsExplicit},
+    .produced = {IRProperty::NoNestedCalls, IRProperty::NormalizedStmtStructure},
+    .invalidated = {IRProperty::CallDirectionsResolved, IRProperty::RuntimeScopesMaterialized,
+                    IRProperty::IterArgCarryClassified}};
 
 // Resolves a returned DistributedTensor to the parameter it writes back via
 // return_lineage::ExplicitReturnedParamIndices, which is a pointer-identity read
@@ -85,6 +96,16 @@ inline const PassProperties kMaterializeDistTensorCtxProperties{
 //    the kernel cannot bind, and passes the actual extent at every call site.
 //    Signature-and-call rewrite only; touches no structural property.
 inline const PassProperties kMaterializeValidShapeSymbolsProperties{};
+
+// Final device representation boundary. Addressed planners additionally prove
+// TileStorageAllocated inside the pass; PTOAS retains symbolic root identities.
+inline const PassProperties kLowerTileToBufferProperties{
+    .required = {IRProperty::SplitIncoreOrch, IRProperty::SSAForm, IRProperty::NoNestedCalls,
+                 IRProperty::ReturnParamsExplicit, IRProperty::TileStorageLegalized},
+    .produced = {IRProperty::BufferIR},
+    .invalidated = {IRProperty::HasMemRefs, IRProperty::IncoreTileOps, IRProperty::AllocatedMemoryAddr,
+                    IRProperty::TileOps2D, IRProperty::TileMemoryInferred, IRProperty::TileTypeCoherence,
+                    IRProperty::TileStorageLegalized, IRProperty::TileStorageAllocated}};
 
 // -- LegalizeGraphBoundary pass (runs after the final Simplify) ---------------
 //    Hoists every boundary scalar a Graph body derives out to its call sites and
@@ -284,7 +305,8 @@ inline const PassProperties kInferTileMemorySpaceProperties{
     .required = {IRProperty::SSAForm, IRProperty::IncoreTileOps, IRProperty::SplitIncoreOrch,
                  IRProperty::NormalizedStmtStructure},
     .produced = {IRProperty::SSAForm, IRProperty::TileMemoryInferred, IRProperty::NormalizedStmtStructure,
-                 IRProperty::AivSplitValid, IRProperty::AccToGmStoreValid, IRProperty::AccCompactValid},
+                 IRProperty::AivSplitValid, IRProperty::AccToGmStoreValid, IRProperty::FixpipeEpilogueValid,
+                 IRProperty::AccCompactValid},
     .invalidated = {IRProperty::AivSplitValid}};
 
 // -- Insert MX scale-address binding pass ------------------------------------

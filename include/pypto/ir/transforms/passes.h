@@ -161,6 +161,9 @@ Pass InitMemRef();
  */
 Pass MaterializeSemanticAliases();
 
+/// Verify canonical storage; allocated=true additionally checks effective address overlap.
+Pass VerifyTileStorage(bool allocated = false);
+
 /**
  * @brief Create a memory reuse pass
  *
@@ -264,6 +267,9 @@ Pass LowerHostTensorCollectives();
  */
 Pass LowerL2TensorCollectives();
 
+/// Guard potentially empty SPMD launches and preserve caller-provided outputs.
+Pass LegalizeSpmdLaunches();
+
 /**
  * @brief Materialize one CommCtx parameter/argument per DistributedTensor parameter.
  */
@@ -283,6 +289,17 @@ Pass MaterializeDistTensorCtx();
  * the symbol has to resolve to it.
  */
 Pass MaterializeValidShapeSymbols();
+
+/**
+ * @brief Replace planned device Tile storage with explicit Buffer IR.
+ *
+ * Runs last, after storage legalization, address placement and signature
+ * materialization. The initial recipe covers dense static rank-2 Vec FP32
+ * allocations, GM transfers, add/mul and copies in straight-line kernels, branches and loops.
+ * Unsupported recipes fail explicitly. Verifies storage closure even when
+ * automatic verification is disabled, and verifies BufferIR after conversion.
+ */
+Pass LowerTileToBuffer();
 
 /**
  * @brief Make every FunctionType::Graph function legal to record and replay

@@ -59,12 +59,16 @@ class IRProperty(Enum):
     HardSyncallOccupancyValid = ...
     IterArgCarryClassified = ...
     AccToGmStoreValid = ...
+    FixpipeEpilogueValid = ...
     AtomicAddDtypeValid = ...
     AccCompactValid = ...
     GraphBoundaryLegalized = ...
     AccStorePhaseValid = ...
     NoScalarKernelReturn = ...
     AivSplitLoweredValid = ...
+    BufferIR = ...
+    TileStorageLegalized = ...
+    TileStorageAllocated = ...
 
 class IRPropertySet:
     """A set of IR properties backed by a bitset."""
@@ -293,6 +297,7 @@ class PassContext:
         memory_planner: MemoryPlanner = MemoryPlanner.PYPTO,
         enable_pypto_l0c_double_buffer: bool = False,
         runtime: RuntimeKind = RuntimeKind.TENSORMAP_AND_RINGBUFFER,
+        enable_buffer_ir: bool = False,
     ) -> None:
         """Create a PassContext with instruments and pass configuration (incl. memory planner).
 
@@ -305,6 +310,9 @@ class PassContext:
         what lands in ``RUNTIME_CONFIG["runtime"]`` in the generated
         ``kernel_config.py``. Passes that legalize runtime-specific IR read it
         from the context.
+
+        ``enable_buffer_ir`` enables the staged Buffer IR development pipeline.
+        It defaults to false while the migration is incomplete.
         """
         ...
 
@@ -333,6 +341,10 @@ class PassContext:
 
     def get_runtime(self) -> RuntimeKind:
         """Get the target Simpler runtime ABI for this context."""
+        ...
+
+    def get_enable_buffer_ir(self) -> bool:
+        """Whether the staged Buffer IR development pipeline is enabled."""
         ...
 
     def get_enable_pypto_l0c_double_buffer(self) -> bool:
@@ -373,6 +385,9 @@ def init_mem_ref() -> Pass:
 
 def materialize_semantic_aliases() -> Pass:
     """Create the semantic must-alias materialization pass (loop-carry / in-place)."""
+
+def verify_tile_storage(allocated: bool = False) -> Pass:
+    """Verify canonical storage; allocated=True also checks effective address overlap."""
 
 def memory_reuse() -> Pass:
     """Create a memory reuse pass."""
@@ -420,6 +435,8 @@ class TypeCheckErrorType(Enum):
     TENSOR_PADDING_MISMATCH = ...
     DISTRIBUTED_WINDOW_IDENTITY_MISMATCH = ...
     TILE_VIEW_MISMATCH = ...
+    BUFFER_DESCRIPTOR_MISMATCH = ...
+    TENSOR_LAYOUT_MISMATCH = ...
 
 def unroll_loops() -> Pass:
     """Create a loop unrolling pass that expands ForKind.Unroll loops at compile time."""
@@ -768,6 +785,10 @@ def materialize_comm_domain_scopes() -> Pass:
 def lower_host_tensor_collectives() -> Pass:
     """Lower host-level ``pld.tensor.allreduce`` calls to builtin collective dispatches."""
 
+def legalize_spmd_launches() -> Pass:
+    """Guard potentially empty SPMD launches, requiring preallocated outputs."""
+    ...
+
 def lower_l2_tensor_collectives() -> Pass:
     """Lower managed collectives written in a CHIP/L2 orchestration body.
 
@@ -778,7 +799,7 @@ def lower_l2_tensor_collectives() -> Pass:
     joins the caller's own task DAG, so ``compute -> collective -> consume`` is
     ordered by ordinary TensorMap dependencies.
 
-    Runs immediately before :func:`derive_call_directions` so the emitted call
+    Runs before :func:`derive_call_directions` so the emitted call
     gets its argument directions and task edges derived like any kernel call.
     Today only ``pld.tensor.all_to_all_v`` with ``core_num=1`` is supported.
     """
@@ -790,9 +811,9 @@ def legalize_graph_boundary() -> Pass:
     """Make every ``FunctionType.Graph`` function legal to record and replay.
 
     Hoists each boundary scalar a Graph body *derives* out to its call sites.
-    Under ``host_build_graph`` a boundary scalar is tracked by the address of its
-    argument slot, so a value computed inside the region has no slot and would be
-    frozen at its first-call value on every later replay, with no warning.
+    Under ``host_build_graph`` a boundary scalar carries its parameter origin.
+    A value computed inside the region loses that origin and would be frozen at
+    its first-call value on every later replay.
 
     Also rejects, at compile time, the boundary shapes the runtime would decline
     to cache — an oversized or empty tensor boundary, runtime-allocated outputs,
@@ -809,6 +830,16 @@ def materialize_valid_shape_symbols() -> Pass:
     scalar parameter, so a precompiled kernel never receives it. Adds the symbol
     as a leading ``Scalar[INDEX]`` parameter and passes the caller's actual extent
     at every call/submit site.
+    """
+
+def lower_tile_to_buffer() -> Pass:
+    """Replace planned device Tile storage with explicit Buffer IR.
+
+    Runs last, after storage legalization, address placement and signature materialization.
+    The initial recipe covers dense static rank-2 Vec FP32 allocations, GM transfers,
+    add/mul and copies in straight-line kernels, branches and loops. Unsupported recipes fail explicitly.
+    Verifies storage closure even when automatic verification is disabled, and verifies
+    BufferIR after conversion.
     """
 
 def stamp_tfree_split() -> Pass:
@@ -1072,6 +1103,7 @@ __all__ = [
     "block_mx_scale_tensor_views",
     "flatten_tile_nd_to_2d",
     "legalize_tile_cast",
+    "legalize_spmd_launches",
     "auto_tile_matmul_l0",
     "canonicalize_tile_slice",
     "infer_tile_memory_space",
@@ -1088,6 +1120,7 @@ __all__ = [
     "materialize_dist_tensor_ctx",
     "legalize_graph_boundary",
     "materialize_valid_shape_symbols",
+    "lower_tile_to_buffer",
     "flatten_call_expr",
     "inline_functions",
     "normalize_stmt_structure",

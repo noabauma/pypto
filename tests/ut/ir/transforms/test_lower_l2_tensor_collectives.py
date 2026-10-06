@@ -111,7 +111,14 @@ def test_collective_becomes_a_local_builtin_kernel_call():
 
 
 def test_synthesized_kernel_signature_and_directions():
-    """The kernel is an AIV function carrying the five collective operands."""
+    """The kernel is an AIV function carrying the five collective operands.
+
+    ``core_num`` is the public op's 6th argument but is gated (compile-time 1)
+    and dropped by this rail, because a kernel parameter would become a dispatch
+    slot ahead of the CommCtx suffix and shift the shared `kernel.cpp.in`'s
+    fixed ``args[5]`` CommContext read. The ABI stays exactly the HOST rail's
+    entry-built one.
+    """
     result = passes.lower_l2_tensor_collectives()(_build_program())
 
     kernel = _get_func(result, _KERNEL_NAME)
@@ -282,7 +289,9 @@ def test_kernel_signature_is_canonical_not_call_site_typed():
     kinds = [type(p.type).__name__ for p in kernel.params]
     # input and send_counts canonical to plain Tensor even though the call site
     # passed DistributedTensors; the other three stay distributed, which is what
-    # supplies the CommCtx parameters.
+    # supplies the CommCtx parameters. core_num is not a parameter at all: the
+    # kernel ABI is five operands plus the ctx suffix, so `args[5]` stays the
+    # CommContext the shared kernel template reads.
     assert kinds == [
         "TensorType",
         "DistributedTensorType",
@@ -290,6 +299,33 @@ def test_kernel_signature_is_canonical_not_call_site_typed():
         "TensorType",
         "DistributedTensorType",
     ], kinds
+
+
+def test_plain_tensor_send_counts_is_rejected():
+    """`send_counts` must be a DistributedTensor on this rail.
+
+    The hand-written kernel resolves each peer's copy through `CommRemotePtr`
+    for the counts pull, so only a distributed operand — the one the managed
+    rail materializes as a window — is usable. The public op's deducer accepts
+    a plain Tensor for the InCore composite path, where counts are consumed
+    locally; accepting it here would produce garbage peer reads.
+    """
+
+    @pl.program
+    class PlainCounts:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            counts: pl.Tensor[[NR, 1], pl.INT32],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
+
+    with pytest.raises(ValueError, match="send_counts must be a DistributedTensor"):
+        passes.lower_l2_tensor_collectives()(PlainCounts)
 
 
 def test_collective_in_a_graph_body_is_lowered():
@@ -348,8 +384,32 @@ def test_unsupported_collective_in_a_chip_body_is_named():
 
 def test_multi_core_request_is_rejected():
     """core_num > 1 is not implemented yet and must fail loudly, not silently."""
-    with pytest.raises(ValueError, match="only core_num=1"):
+    with pytest.raises(ValueError, match="only a compile-time core_num=1"):
         passes.lower_l2_tensor_collectives()(_build_program(core_num=2))
+
+
+def test_int8_synthesizes_int8_variant():
+    """INT8 is the RFC #2521 A1 canonical payload and must share the CHIP rail."""
+
+    @pl.program
+    class Int8Exchange:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.INT8]],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.INT8]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.INT8]:
+            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
+
+    result = passes.lower_l2_tensor_collectives()(Int8Exchange)
+    kernel = _get_func(result, "__builtin_all_to_all_v__int8")
+    assert kernel is not None
+    attrs = dict(kernel.attrs)
+    template_vars = dict(item.split("=", 1) for item in attrs["builtin_template_vars"].split(","))
+    assert template_vars == {"dtype_cpp": "int8_t"}
 
 
 if __name__ == "__main__":

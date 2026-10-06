@@ -11,6 +11,7 @@
 
 import logging
 import os
+import tempfile
 from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -213,6 +214,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
             else outer.get_enable_pypto_l0c_double_buffer()
         )
         rt = runtime if runtime is not None else outer.get_runtime()
+        buffer_ir = outer.get_enable_buffer_ir()
     else:
         instruments = list(extra_instruments)
         vlevel = (
@@ -223,7 +225,8 @@ def _run_pass_pipeline(  # noqa: PLR0913
         mplan = memory_planner if memory_planner is not None else _passes.MemoryPlanner.PYPTO
         dbc_flag = enable_pypto_l0c_double_buffer if enable_pypto_l0c_double_buffer is not None else False
         rt = runtime if runtime is not None else _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
-    ctx = _passes.PassContext(instruments, vlevel, dphase, disabled, mplan, dbc_flag, rt)
+        buffer_ir = False
+    ctx = _passes.PassContext(instruments, vlevel, dphase, disabled, mplan, dbc_flag, rt, buffer_ir)
 
     if mplan == _passes.MemoryPlanner.PTOAS:
         logger.warning(
@@ -250,6 +253,32 @@ def _run_pass_pipeline(  # noqa: PLR0913
             )
 
     return _PassPipelineResult(transformed_program, mplan, effective_backend_type, rt)
+
+
+def make_default_output_dir(name: str) -> str:
+    """Create a fresh ``<base>/<name>_<YYYYmmdd_HHMMSS>_<random>`` directory.
+
+    ``<base>`` is ``PYPTO_PROG_BUILD_DIR`` when set and non-empty, else
+    ``build_output``.
+
+    Args:
+        name: Program name used as the directory prefix
+
+    Returns:
+        Path of the newly created, empty directory
+    """
+    # ``or`` (not get's default arg) so an empty-but-set env var
+    # (``export PYPTO_PROG_BUILD_DIR=``) still falls back to build_output
+    # rather than writing artifacts into the current working directory.
+    base = os.environ.get("PYPTO_PROG_BUILD_DIR") or "build_output"
+    os.makedirs(base, exist_ok=True)
+    # The timestamp is for humans (readable, sorts chronologically); mkdtemp's
+    # random suffix is what guarantees uniqueness. A bare one-second timestamp
+    # created with ``exist_ok=True`` let two same-named compiles within one
+    # second share a directory, the second silently overwriting the first's
+    # kernels -- a batch compiled up front then dispatched the wrong kernel.
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return tempfile.mkdtemp(prefix=f"{name}_{timestamp}_", dir=base)
 
 
 def compile(  # noqa: PLR0913
@@ -289,10 +318,11 @@ def compile(  # noqa: PLR0913
 
     Args:
         program: Input Program to compile
-        output_dir: Output directory. When None, defaults to
-            ``<base>/<program_name>_<timestamp>``, where ``<base>`` is the
-            ``PYPTO_PROG_BUILD_DIR`` environment variable if set (and
-            non-empty), else ``build_output``.
+        output_dir: Output directory. When None, a fresh directory
+            ``<base>/<program_name>_<YYYYmmdd_HHMMSS>_<random>`` is created per call, where
+            ``<base>`` is the ``PYPTO_PROG_BUILD_DIR`` environment variable if
+            set (and non-empty), else ``build_output``. The suffix is opaque --
+            do not derive one; read ``compiled.output_dir`` instead.
         strategy: Optimization strategy to use (default: Default)
         dump_passes: Per-pass IR dump control. A ``PassDumpLevel``
             (``NONE`` / ``CONCISE`` / ``EXPLICIT``) or a ``bool``
@@ -380,14 +410,9 @@ def compile(  # noqa: PLR0913
     _select_backend(backend_type=backend_type, platform=platform)
 
     if output_dir is None:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        # ``or`` (not get's default arg) so an empty-but-set env var
-        # (``export PYPTO_PROG_BUILD_DIR=``) still falls back to build_output
-        # rather than writing artifacts into the current working directory.
-        base = os.environ.get("PYPTO_PROG_BUILD_DIR") or "build_output"
-        output_dir = os.path.join(base, f"{program.name}_{timestamp}")
-
-    os.makedirs(output_dir, exist_ok=True)
+        output_dir = make_default_output_dir(program.name)
+    else:
+        os.makedirs(output_dir, exist_ok=True)
 
     _validate_pass_context_conflicts(
         operation="compile",

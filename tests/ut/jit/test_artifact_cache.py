@@ -19,11 +19,18 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._fslock import file_lock
 from pypto._identity import ToolchainIdentity, digest_record
 from pypto.jit import artifact_cache
 from pypto.jit._artifact_manifest import MANIFEST_NAME, ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
-from pypto.jit.artifact_cache import ArtifactLookup, ArtifactStore, BuildDisposition, LookupStatus
+from pypto.jit.artifact_cache import (
+    ArtifactLookup,
+    ArtifactStore,
+    BuildDisposition,
+    BuildFailure,
+    LookupStatus,
+)
 
 
 def _key(source="source"):
@@ -573,6 +580,16 @@ def test_private_builds_coalesce_across_store_instances(store, monkeypatch, fail
     assert len(calls) == 1
     assert all(result is results[0] for result in results)
     assert results[0].disposition is BuildDisposition.PRIVATE
+    assert (
+        results[0].failure
+        is {
+            "invalid": BuildFailure.INVALID,
+            "storage_error": BuildFailure.STORAGE,
+            "readonly": None,
+            "lock": BuildFailure.LOCK,
+            "publication": BuildFailure.PUBLICATION,
+        }[failure]
+    )
     assert results[0].value is not None
     assert results[0].value.read_bytes() == b"generated code"
     assert not artifact_cache._build_flights.pending
@@ -750,6 +767,44 @@ def test_spawned_processes_deduplicate_and_dead_process_releases_lock(store):
         if process.is_alive():
             process.kill()
             process.join(timeout=10)
+
+
+@pytest.mark.parametrize("state", list(ArtifactState))
+def test_capabilities_select_separate_artifact_slots(store, state):
+    program = _spec(state)
+    kernel = replace(program, execution_capabilities=ExecutionCapabilities((ArtifactExecutionMode.KERNEL,)))
+    first = store.get_or_build(_key(), program, _builder).handle
+    assert store.lookup(_key(), kernel).status is LookupStatus.MISS
+    second = store.get_or_build(_key(), kernel, _builder).handle
+    assert first.directory != second.directory
+    for handle in (first, second):
+        marker = json.loads((handle.directory / MANIFEST_NAME).read_text())
+        assert marker["supported_execution_modes"] == handle.spec.execution_capabilities.record()
+        assert store.lookup(handle.key, handle.spec).status is LookupStatus.HIT
+
+
+@pytest.mark.parametrize("state", list(ArtifactState))
+def test_capability_tampering_invalidates_manifest(store, state):
+    handle = store.get_or_build(_key(), _spec(state), _builder).handle
+    path = handle.directory / MANIFEST_NAME
+    marker = json.loads(path.read_text())
+    marker["supported_execution_modes"] = ["kernel"]
+    path.write_text(json.dumps(marker))
+    assert store.lookup(handle.key, handle.spec).status is LookupStatus.INVALID
+
+
+def test_execution_capabilities_are_canonical_and_immutable():
+    program, kernel = ArtifactExecutionMode.PROGRAM, ArtifactExecutionMode.KERNEL
+    supplied = [program, kernel]
+    capabilities = ExecutionCapabilities.from_record([mode.value for mode in supplied])
+    assert capabilities.record() == ["kernel", "program"]
+    record = capabilities.record()
+    record.clear()
+    assert capabilities.modes == (kernel, program)
+    assert (
+        replace(_spec(), execution_capabilities=capabilities).digest
+        == replace(_spec(), execution_capabilities=ExecutionCapabilities((kernel, program))).digest
+    )
 
 
 if __name__ == "__main__":

@@ -15,6 +15,8 @@ This package provides Python bindings for the PyPTO C++ library.
 
 from typing import cast
 
+from pypto._cache_config import CacheConfig, CacheStats, cache_stats, configure_cache
+
 # Import IR module (includes operations and core IR types)
 from . import compile_profiling, ir, language, runtime
 from .pypto_core import (
@@ -51,6 +53,7 @@ DT_UINT16: DataType = cast(DataType, DataType.UINT16)
 DT_UINT32: DataType = cast(DataType, DataType.UINT32)
 DT_UINT64: DataType = cast(DataType, DataType.UINT64)
 DT_FP4: DataType = cast(DataType, DataType.FP4)
+DT_FP4E2M1X2: DataType = cast(DataType, DataType.FP4E2M1X2)
 DT_FP8E4M3FN: DataType = cast(DataType, DataType.FP8E4M3FN)
 DT_FP8E5M2: DataType = cast(DataType, DataType.FP8E5M2)
 DT_FP8E8M0: DataType = cast(DataType, DataType.FP8E8M0)
@@ -62,6 +65,10 @@ DT_HF8: DataType = cast(DataType, DataType.HF8)
 DT_INDEX: DataType = cast(DataType, DataType.INDEX)
 
 __all__ = [
+    "CacheConfig",
+    "CacheStats",
+    "cache_stats",
+    "configure_cache",
     # Modules
     "codegen",
     "ir",
@@ -100,6 +107,7 @@ __all__ = [
     "DT_UINT32",
     "DT_UINT64",
     "DT_FP4",
+    "DT_FP4E2M1X2",
     "DT_FP8E4M3FN",
     "DT_FP8E5M2",
     "DT_FP8E8M0",

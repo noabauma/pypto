@@ -26,6 +26,7 @@ import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, backend, codegen, ir
 from pypto.backend import BackendType, pto_backend
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import (
     _emit_group_output,
     _format_error_report,
@@ -172,7 +173,7 @@ def test_gm_scalar_write_between_converted_ops_keeps_store_and_reload():
 
     mlir = _generate_default_mlir(Before)
     lines = _get_mlir_lines(mlir)
-    scalar_store = _single_line(lines, "pto.store_scalar")
+    scalar_store = _single_line(lines, "pto.store ")
     assert ", %arg0[" in scalar_store, "the scalar store must target the original x pointer"
     assert "pto.tsetval" not in mlir, "a GM write must not be redirected into a UB tile"
     loads = [line for line in lines if "pto.tload " in line]
@@ -976,9 +977,9 @@ def test_pto_codegen_lowered_mixed_store_keeps_ptr():
     """Low-level mixed stores keep distinct tensor-view and pointer SSA values.
 
     Regression for #1493: slice-assign lowers to `pto.make_tensor_view`/`tstore`
-    (a `!pto.tensor_view`) while pl.write lowers to `store_scalar` (a `!pto.ptr`).
+    (a `!pto.tensor_view`) while pl.write lowers to `pto.store` (a `!pto.ptr`).
     Both must not bind to the same SSA name, or ptoas rejects one value typed two
-    ways. The base pointer must flow through to store_scalar, not the view SSA.
+    ways. The base pointer must flow through to pto.store, not the view SSA.
 
     ConvertTensorToTileOps rejects this source-level combination for memory
     coherence (#2005), so this codegen-only invariant is tested on already
@@ -1006,9 +1007,38 @@ def test_pto_codegen_lowered_mixed_store_keeps_ptr():
     partition_view = _single_line(lines, f"{tstore_view_match.group(1)} = pto.partition_view")
     assert "!pto.tensor_view" in partition_view
     assert "!pto.partition_tensor_view" in partition_view
-    store_scalar = _single_line(lines, "pto.store_scalar")
-    assert "_view[" not in store_scalar, f"store_scalar must use ptr, not view: {store_scalar}"
+    store_scalar = _single_line(lines, "pto.store ")
+    assert "_view[" not in store_scalar, f"pto.store must use ptr, not view: {store_scalar}"
     assert "!pto.ptr<f32>" in store_scalar
+
+
+@pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])
+def test_scalar_pointer_load_store_ptoas(tmp_path, dtype):
+    """Tensor scalar accesses use the unified PTOAS 0.64 pointer operations."""
+    tensor_type = ir.TensorType([4, 8], dtype)
+    ib = IRBuilder()
+    with ib.function("scalar_copy", type=ir.FunctionType.InCore) as f:
+        source = f.param("source", tensor_type)
+        dest = f.param("dest", tensor_type)
+        f.return_type(tensor_type)
+        value = ib.let("value", tensor_ops.read(source, [1, 2]))
+        result = ib.let("result", tensor_ops.write(dest, [2, 3], value))
+        ib.return_stmt(result)
+
+    mlir = _generate_mlir(ir.Program([f.get_result()], "ScalarCopy", ir.Span.unknown()))
+    lines = _get_mlir_lines(mlir)
+    load = _single_line(lines, " = pto.load ")
+    store = _single_line(lines, "pto.store ", startswith=True)
+    assert "%arg0[" in load
+    assert ", %arg1[" in store
+    assert load.split(" = ", 1)[0] in store
+    assert "pto.load_scalar" not in mlir
+    assert "pto.store_scalar" not in mlir
+
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    cpp = pto_backend._compile_pto_module(mlir, "scalar_copy", str(tmp_path))
+    assert "scalar_copy" in cpp
 
 
 def test_pto_codegen_tile_mul():
@@ -2727,6 +2757,118 @@ def test_pto_codegen_keeps_loop_carried_tile_distinct_from_reshape_result():
     assert "rows=1, cols=16" in tadd_line, f"Expected row-vector operands in tadd, got: {tadd_line}"
 
 
+def test_pto_codegen_reshaped_row_slice_under_if_keeps_its_row_offset():
+    """A reshape of a row slice under an ``if`` is addressed at the slice's row, not the parent's base.
+
+    Simplify substitutes constants only at function-body top level, so inside each
+    ``if`` the page offset stays a scalar Var (``r0 = 32``) and the view MemRef offset
+    stays symbolic (``r0 * 4``). ``tile.reshape`` emits no op: the ``pto.tmul`` reads the
+    reshape's own ``alloc_tile``, so that tile's ``addr`` is the only thing placing page 1
+    at row 32. Dropping the symbolic offset aliased it onto the parent base, so page 1
+    silently read page 0's rows.
+    """
+
+    @pl.program
+    class PagedColumnSlice:
+        @pl.function(type=pl.FunctionType.InCore)
+        def paged(
+            self,
+            x: pl.Tensor[[64, 64], pl.FP32],
+            n: pl.Tensor[[1], pl.INT32],
+            scale: pl.Tensor[[2, 32], pl.FP32],
+            output: pl.Out[pl.Tensor[[2, 32], pl.FP32]],
+        ) -> pl.Tensor[[2, 32], pl.FP32]:
+            limit = pl.cast(pl.read(n, [0]), pl.INDEX)
+            col = pl.row_sum(x)
+            for page in pl.unroll(2):
+                if page < limit:
+                    r0 = page * 32
+                    part = pl.reshape(col[r0 : r0 + 32, :], [1, 32])
+                    output[page : page + 1, 0:32] = pl.mul(part, scale[page : page + 1, 0:32])
+            return output
+
+    mlir_code = _generate_default_mlir(PagedColumnSlice)
+    alloc_addr = {}
+    for line in _get_alloc_tile_lines(mlir_code):
+        match = re.match(r"(%\w+) = pto\.alloc_tile addr = (%\w+)", line)
+        assert match, f"Expected an addressed alloc_tile, got: {line}"
+        alloc_addr[match.group(1)] = match.group(2)
+
+    col_allocs = [line for line in _get_alloc_tile_lines(mlir_code) if "rows=64, cols=1," in line]
+    assert len(col_allocs) == 1, f"Expected one row_sum column alloc_tile, got: {col_allocs}"
+    col_addr = alloc_addr[col_allocs[0].split(" = ", 1)[0]]
+    tmul_lines = _find_lines(_get_mlir_lines(mlir_code), "pto.tmul ", startswith=True)
+    assert len(tmul_lines) == 2, f"Expected one pto.tmul per page, got: {tmul_lines}"
+    page_addrs = []
+    for line in tmul_lines:
+        reshaped = re.match(r"pto\.tmul ins\((%\w+),", line)
+        assert reshaped, f"Expected pto.tmul to read the reshaped slice first, got: {line}"
+        page_addrs.append(alloc_addr[reshaped.group(1)])
+
+    assert page_addrs[1] != col_addr, (
+        f"Page 1's reshaped slice is addressed at the parent base {col_addr}; it must be offset by 32 rows"
+    )
+    assert page_addrs[0] != page_addrs[1], f"Both pages read the same address {page_addrs[0]}"
+
+
+def test_pto_codegen_reshaped_row_slice_in_spmd_body_gets_constant_row_address():
+    """A reshaped row slice at a constant row inside ``pl.spmd`` compiles at that row's address.
+
+    Simplify does not substitute ``r0 = page * 32`` inside the ``pl.spmd`` body, so the
+    view offset is ``r0 * 4`` when addresses are assigned. After outlining, the final
+    Simplify substitutes ``r0`` into the statements and deletes its binding. A symbolic
+    address left naming ``r0`` fails codegen ("cannot materialize symbol"), and one
+    collapsed to the base makes page 1 read page 0's rows; the address must be folded
+    to ``base + 32 * 4``.
+    """
+
+    @pl.program
+    class SpmdColumnSlice:
+        @pl.function(type=pl.FunctionType.Orchestration, level=pl.Level.CHIP, role=pl.Role.Orchestrator)
+        def paged(
+            self,
+            x: pl.Tensor[[128, 64], pl.FP32],
+            scale: pl.Tensor[[4, 32], pl.FP32],
+            output: pl.Out[pl.Tensor[[4, 32], pl.FP32]],
+        ) -> pl.Tensor[[4, 32], pl.FP32]:
+            for blk in pl.spmd(2, name_hint="paged_spmd"):
+                col = pl.row_sum(pl.slice(x, [64, 64], [blk * 64, 0]))
+                for page in pl.unroll(2):
+                    r0 = page * 32
+                    dst = blk * 2 + page
+                    part = pl.reshape(col[r0 : r0 + 32, :], [1, 32])
+                    output[dst : dst + 1, 0:32] = pl.mul(part, scale[dst : dst + 1, 0:32])
+            return output
+
+    lowered = _run_default_passes(SpmdColumnSlice)
+    kernels = [func for func in lowered.functions.values() if ir.is_incore_type(func.func_type)]
+    assert len(kernels) == 1, f"Expected one outlined kernel, got: {[func.name for func in kernels]}"
+    kernel = kernels[0]
+
+    reshape_addrs: list[int] = []
+    root_addr: list[int] = []
+
+    class _Collector(ir.IRVisitor):
+        def visit_assign_stmt(self, stmt):  # type: ignore[override]
+            memref = stmt.var.type.memref if isinstance(stmt.var.type, ir.TileType) else None
+            if memref is not None and isinstance(stmt.value, ir.Call):
+                address = memref.byte_offset_
+                if stmt.value.op.name == ir.get_op("tile.reshape").name:
+                    assert isinstance(address, ir.ConstInt), f"Symbolic reshape address: {address}"
+                    reshape_addrs.append(address.value)
+                elif stmt.value.op.name == ir.get_op("tile.row_sum").name:
+                    assert isinstance(address, ir.ConstInt)
+                    root_addr.append(address.value)
+            super().visit_assign_stmt(stmt)
+
+    _Collector().visit_stmt(kernel.body)
+    assert len(root_addr) == 1, f"Expected one row_sum column, got {root_addr}"
+    assert reshape_addrs == [root_addr[0], root_addr[0] + 32 * 4]
+
+    mlir_code = _generate_mlir(ir.Program([kernel], kernel.name, lowered.span))
+    assert "pto.tmul" in mlir_code
+
+
 def test_pto_codegen_if_stmt_only_returns_scalars_for_tile_phi():
     """IfStmt should materialize tile phi values via branch-local copies, not scf.if results."""
 
@@ -3629,6 +3771,60 @@ def test_gm_slot_buffer_regions_do_not_overlap_across_pipes():
     # 2048, and ignoring slot_num as well would put it at 1024 — both inside pipe 0's region.
     for line in addptrs:
         assert "%c4096_index" in line, f"Pipe 1 must start past pipe 0's full two-ring footprint, got: {line}"
+
+
+def test_annotated_scalar_index_expression_stores_an_i32_value():
+    """An INT32-annotated scalar over an INDEX expression emits type-consistent MLIR.
+
+    Before #2779 was fixed the parser bound ``Var[INT32]`` to an INDEX-typed RHS,
+    and this emitter — dispatching on the Var's IR dtype — concluded no cast was
+    needed and fed the ``index`` SSA value straight into the ``i32`` operand of
+    ``pto.store_scalar``. PTOAS then rejected the module with ``use of value '%2'
+    expects different type than prior uses: 'i32' vs 'index'``, naming neither the
+    variable nor the user's line. Assert the def/use types agree instead.
+    """
+
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.InCore)
+        def k(self, out: pl.Out[pl.Tensor[[1, 1], pl.INT32]]) -> pl.Tensor[[1, 1], pl.INT32]:
+            for i in pl.range(4):
+                v: pl.Scalar[pl.INT32] = pl.cast(i, pl.INT32) + 1
+                pl.write(out, [0, 0], v)
+            return out
+
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend910B)
+    lines = _get_mlir_lines(_generate_default_mlir(Prog))
+
+    store = _single_line(lines, "pto.store ", startswith=True)
+    operand = store.split()[1].rstrip(",")
+    defs = {line.split(" = ", 1)[0].strip(): line for line in lines if " = " in line}
+    assert operand in defs, f"stored value {operand} has no definition: {store}"
+    definition = defs[operand].split(" loc(")[0]
+    assert definition.endswith(": index to i32"), (
+        f"value stored into an i32 pointer must be defined as i32, got: {definition}"
+    )
+
+
+@pytest.mark.parametrize("namespace", ["tile", "tensor"])
+@pytest.mark.parametrize("op", ["get_block_idx", "get_block_num", "get_subblock_idx"])
+def test_annotated_index_call_stores_an_i32_value(namespace, op):
+    """Identity calls must convert their INDEX result before an INT32 store."""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def k(self, out: pl.Out[pl.Tensor[[1, 1], pl.INT32]]) -> pl.Tensor[[1, 1], pl.INT32]:
+        v: pl.Scalar[pl.INT32] = pl.{namespace}.{op}()
+        pl.write(out, [0, 0], v)
+        return out
+""")
+    lines = _get_mlir_lines(_generate_default_mlir(program))
+    store = _single_line(lines, "pto.store ", startswith=True)
+    operand = store.split()[1].rstrip(",")
+    definitions = {line.split(" = ", 1)[0]: line for line in lines if " = " in line}
+    assert definitions[operand].split(" loc(")[0].endswith(": index to i32")
 
 
 if __name__ == "__main__":

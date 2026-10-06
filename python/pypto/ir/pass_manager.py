@@ -240,13 +240,16 @@ class PassManager:
             passes.fold_no_op_reshape,
             passes.fuse_create_assemble_to_slice,
             # Rewrite a managed collective written in a CHIP/L2 orchestration
-            # body into one local builtin AIV task. It runs here, immediately
+            # body into one local builtin AIV task. It runs here,
             # before DeriveCallDirections, because the emitted call must get its
             # argument directions and TensorMap task edges derived like any
             # other kernel call — that is what orders compute -> collective ->
             # consume inside a single per-rank pipeline. HOST orchestrators are
             # untouched; they keep the per-device fan-out rail below.
             passes.lower_l2_tensor_collectives,
+            # Guard dynamic launches before deriving directions and dependencies
+            # so both branches participate in storage/task lineage analysis.
+            passes.legalize_spmd_launches,
             passes.derive_call_directions,
             lambda: passes.auto_derive_task_dependencies(analyze_auto_scopes=analyze_auto_scopes_for_deps),
             passes.expand_manual_phase_fence,
@@ -361,6 +364,7 @@ class PassManager:
         # MemoryReuse yet still select dbC=2, coalescing the two co-live L0C accumulators
         # into one shrunk single-buffer tile (see _check_planner_consistency).
         self._construction_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
+        self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else False
         skipped_mem_planning_passes: tuple[str, ...]
         if self._construction_planner == passes.MemoryPlanner.PTOAS:
             skipped_mem_planning_passes = ("MemoryReuse", "AllocateMemoryAddr")
@@ -379,9 +383,16 @@ class PassManager:
         )
         for pass_factory in pass_factories:
             pass_obj = pass_factory()
+            if self._construction_buffer_ir and pass_obj.get_name() == "AllocateMemoryAddr":
+                self._pipeline.add_pass(passes.verify_tile_storage())
             if pass_obj.get_name() in skipped_mem_planning_passes:
                 continue
             self._pipeline.add_pass(pass_obj)
+            if self._construction_buffer_ir and pass_obj.get_name() == "AllocateMemoryAddr":
+                self._pipeline.add_pass(passes.verify_tile_storage(allocated=True))
+
+        if self._construction_buffer_ir:
+            self._pipeline.add_pass(passes.lower_tile_to_buffer())
 
     @property
     def passes(self) -> tuple[passes.Pass, ...]:
@@ -394,7 +405,7 @@ class PassManager:
         return self._pipeline.get_pass_names()
 
     def _check_planner_consistency(self) -> None:
-        """Fail loud if the run-time memory planner differs from the construction-time one.
+        """Reject memory-planner or Buffer IR mode changes after construction.
 
         The pass list is fixed at construction: DSA_RP drops ``MemoryReuse`` and
         PTOAS also drops ``AllocateMemoryAddr``. Planner-gated pass behaviour,
@@ -402,10 +413,17 @@ class PassManager:
         ``GetMemoryPlanner()`` at execution time. Constructing under one planner
         and running under another would therefore combine the wrong pass list
         with the chosen lowering. ``compile()`` builds and runs under one
-        context, so this guard only catches direct PassManager misuse.
+        context, so this guard only catches direct PassManager misuse. The Buffer
+        IR mode also fixes which storage verifiers are present and must match.
         """
         ctx = passes.PassContext.current()
         run_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
+        run_buffer_ir = ctx.get_enable_buffer_ir() if ctx else False
+        if run_buffer_ir != self._construction_buffer_ir:
+            raise RuntimeError(
+                "PassManager enable_buffer_ir changed after construction. Build and run the "
+                "PassManager inside the same PassContext."
+            )
         if run_planner != self._construction_planner:
             raise RuntimeError(
                 f"PassManager was constructed under memory_planner={self._construction_planner!r} "
@@ -436,8 +454,9 @@ class PassManager:
 
         Raises:
             ValueError: If dumping is enabled but output_dir is None
-            RuntimeError: If the run-time memory planner differs from the one the
-                PassManager was constructed under (see _check_planner_consistency)
+            RuntimeError: If the run-time memory planner or Buffer IR mode differs
+                from the configuration used to construct the PassManager
+                (see _check_planner_consistency).
         """
         self._check_planner_consistency()
         dump_level = coerce_dump_level(dump_ir)
@@ -551,6 +570,7 @@ class PassManager:
         mplan = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         dbc_flag = ctx.get_enable_pypto_l0c_double_buffer() if ctx else False
         runtime = ctx.get_runtime() if ctx else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+        buffer_ir = ctx.get_enable_buffer_ir() if ctx else False
         outer_phase = ctx.get_diagnostic_phase() if ctx else passes.get_default_diagnostic_phase()
         if outer_phase == passes.DiagnosticPhase.POST_PASS:
             inner_phase = passes.DiagnosticPhase.PRE_PIPELINE
@@ -558,7 +578,14 @@ class PassManager:
             inner_phase = outer_phase
 
         with passes.PassContext(
-            [*outer_instruments, *extra_instruments], level, inner_phase, disabled, mplan, dbc_flag, runtime
+            [*outer_instruments, *extra_instruments],
+            level,
+            inner_phase,
+            disabled,
+            mplan,
+            dbc_flag,
+            runtime,
+            buffer_ir,
         ):
             try:
                 return self._pipeline.run(input_ir)
@@ -596,6 +623,7 @@ class PassManager:
         mplan = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         dbc_flag = ctx.get_enable_pypto_l0c_double_buffer() if ctx else False
         runtime = ctx.get_runtime() if ctx else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+        buffer_ir = ctx.get_enable_buffer_ir() if ctx else False
         dphase = ctx.get_diagnostic_phase() if ctx else passes.get_default_diagnostic_phase()
         if ctx:
             disabled = ctx.get_disabled_diagnostics()
@@ -604,7 +632,14 @@ class PassManager:
             disabled.insert(passes.DiagnosticCheck.UnusedControlFlowResult)
 
         with passes.PassContext(
-            [*outer_instruments, timing_instrument], level, dphase, disabled, mplan, dbc_flag, runtime
+            [*outer_instruments, timing_instrument],
+            level,
+            dphase,
+            disabled,
+            mplan,
+            dbc_flag,
+            runtime,
+            buffer_ir,
         ):
             try:
                 return self._pipeline.run(input_ir)

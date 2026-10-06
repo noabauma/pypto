@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from pypto._cache_config import CacheConfig
 from pypto.backend import BackendType
 from pypto.ir.pass_manager import OptimizationStrategy, PassDumpLevel
 from pypto.pypto_core import backend as _backend_core
@@ -235,6 +236,7 @@ class RunConfig:
     does not execute or write compilation artifacts.
 
     Attributes:
+        cache_config: Complete per-call persistent-cache policy. None uses process or environment defaults.
         arch: Target architecture, as the codegen backend that names it —
             ``BackendType.Ascend910B`` (a2a3) or ``BackendType.Ascend950`` (a5).
         execution_mode: :class:`ExecutionMode.SIM` or ``ONBOARD``.
@@ -259,8 +261,10 @@ class RunConfig:
         save_kernels: If ``True``, retain generated artefacts after execution.
             When ``False`` (default), a temporary directory is used and cleaned up.
         save_kernels_dir: Directory to save generated artefacts when *save_kernels*
-            is ``True``.  If ``None``, a timestamped directory is created under
-            ``build_output/<program_name>_<timestamp>``.
+            is ``True``.  If ``None``, a fresh directory
+            ``<base>/<program_name>_<YYYYmmdd_HHMMSS>_<random>`` is created per
+            call, where ``<base>`` is ``PYPTO_PROG_BUILD_DIR`` if set (and
+            non-empty), else ``build_output``.
         codegen_only: If ``True``, stop after code generation without executing
             on device.  Useful for validating compilation output.
         enable_chip_swimlane: Chip swimlane collection **level** — per-task
@@ -348,7 +352,7 @@ class RunConfig:
             If the directory already contains all required ``.pt`` files they
             are reused; otherwise the directory is created and data is generated
             there.  Use a path from a previous run
-            (e.g. ``build_output/<name>_<ts>/data``) to reuse existing golden
+            (e.g. ``build_output/<name>_<ts>_<random>/data``) to reuse existing golden
             data, or specify a new path to persist data to a fixed location.
         aicpu_thread_num: Optional per-invocation override of the AICPU
             thread count. ``None`` (default) defers to the value baked
@@ -433,6 +437,7 @@ class RunConfig:
     ring_task_window: int | list[int] | tuple[int, ...] | None = None
     ring_heap: int | list[int] | tuple[int, ...] | None = None
     ring_dep_pool: int | list[int] | tuple[int, ...] | None = None
+    cache_config: CacheConfig | None = None
     distributed_config: "DistributedConfig | None" = None
     analyze_auto_scopes_for_deps: bool = False
     memory_planner: MemoryPlanner | None = None
@@ -831,8 +836,7 @@ class DfxOptions:
 class RunOptions:
     """What a dispatch reads: where it runs, how big its rings are, what it collects.
 
-    Everything here is per-launch. Nothing here reaches compilation — an
-    artifact compiled once can be dispatched under any number of these.
+    Everything here is per-launch. Nothing here reaches compilation.
 
     ``platform`` appears in both halves because it is genuinely two decisions
     that must agree: the target codegen builds for, and the device the worker

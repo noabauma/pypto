@@ -46,38 +46,47 @@ This normalization happens before `InjectGMPipeBuffer`, so a backend-injected
 signatures. It does not require `sync_start`: AIC and AIV are subslots of one
 mixed task, while `sync_start` controls multi-block SPMD launch admission.
 
-## Unsplittable transpose: reject with an actionable error
+## Unsplittable transpose: checked earlier, not here
 
-A requested vector split is **rejected with a `ValueError`** when the kernel
-contains a `tile.transpose` that **swaps the split axis**. `tile.transpose` swaps
-two axes, so the per-lane split data migrates to the *other* dimension while
-`SplitVectorKernel` still halves the *original* split axis — it cannot type such a
-transpose correctly, so the result would be mis-shaped and miscompute. This is
-independent of split mode (UP_DOWN dim 0 / LEFT_RIGHT dim 1) and dtype.
+A `tile.transpose` that **swaps the split axis** cannot be split correctly: the
+per-lane data migrates to the *other* dimension while the split still halves the
+*original* axis, so the result would be mis-shaped and miscompute. This pass no
+longer reports it. The check moved to where the context it needs still exists:
 
-The split is a performance decision the user owns, so the pass does not silently
-drop it (which would compile a slower kernel than asked for). It fails loud and
-points at the offending transpose with two fix directions:
+| Shape | Reported by |
+| ----- | ----------- |
+| A `pl.split_aiv` region | [`AivSplitValid`](99-verifier.md) check (l), with [`LowerAutoVectorSplit`](23-lower_auto_vector_split.md) as the backstop |
+| A function-level `pl.split` (no region) | `LowerAutoVectorSplit` |
 
-1. **Drop the split** — set `attrs={"split": pl.SplitMode.NONE}` (or remove the
-   `pl.split(...)` optimization). This is the same un-split kernel the user can
-   already request directly.
-2. **Eliminate the transpose** — e.g. replace a transpose-then-row-index with a
-   direct column slice such as `pre[:, h:h+1]`. This keeps the split, so the
-   kernel still gets the requested speedup, and also avoids the pto-isa FP
-   transpose tail-path miscompute on device.
+Reporting it here could only ever produce a worse diagnostic: the walk that
+would raise the region case is `AppendConsumed`, which *erases* the wrapper it
+would have to name, so it could state neither the region's mode nor the
+offending result nor a fix. And the function-level case sat here only because
+this pass sees **every** function, including the pure-vector `pl.split` kernels
+`LowerAutoVectorSplit` declines to lower; that pass now validates its
+pass-through branch, which closes the gap without the late diagnostic.
 
-`split_axis::FindTransposeSplitHazard` detects this at the start of
-`ExpandMixedFunction`: it flags the first `tile.transpose` whose source is
-**non-singleton on the split axis** (a source that is singleton on the split axis
-carries no split data — the no-op broadcast case — and is left split; a dynamic,
-non-`ConstInt` extent is treated as non-singleton and flagged conservatively).
+**A whole-function backstop remains here, as an `INTERNAL_CHECK_SPAN`.** This
+pass is documented below as invocable on its own after `InferTileMemorySpace`,
+and a bare pass call does **not** enforce `required` properties — only
+`PassPipeline` does. So a caller who skips `LowerAutoVectorSplit` arrives with
+`AivSplitLoweredValid` unmet, and without the guard the kernel expands silently
+and `SplitVectorKernel` mis-shapes it. It is internal rather than user-facing
+because the failure is an unmet pass prerequisite, not a fact the author can
+read off their source, so the message names the skipped step instead of giving
+authoring advice.
+
+`split_axis::FindTransposeSplitHazard` is still the shared detector: it flags the
+first `tile.transpose` whose source is **non-singleton on the split axis** (a
+singleton source carries no split data — the no-op broadcast case — and is left
+split; a dynamic, non-`ConstInt` extent is treated as non-singleton and flagged
+conservatively).
 
 `SplitRegionConsumer` validates each retained or synthesized region using its
 own split axis, erases the wrapper, and records placement on the same consumed
 body used by both mixed-function classification and expansion. Pure-AIV functions
-also consume their regions here. Functions with no regions retain the existing
-whole-function transpose check and skip region consumption without rebuilding their bodies. Erased-region comments are prepended to the first emitted statement without mutating input metadata, including when a boundary expands into transport operations.
+also consume their regions here. Functions with no regions skip region
+consumption without rebuilding their bodies. Erased-region comments are prepended to the first emitted statement without mutating input metadata, including when a boundary expands into transport operations.
 
 The pass requires `AivSplitLoweredValid`. Source boundaries use strict operand
 memory rules; lowered verification retains those checks for locally defined operands. Expansion checks operand availability, using lexical placement for inline calls as well as bound values, on the producing
@@ -117,9 +126,9 @@ Ascend910B (a2a3) — cross-core transfer goes through GM → Mat, and Mat only 
 | Vec→Mat | preserve original | — |
 | Mat/Acc→Vec | preserve original | — |
 
-On both backends, the AIV push side (V→C) inserts a `tile.move` before `tpush_to_aic` to convert the source tile into the required fractal layout. The `tile.move` helper (`CreateMove`) propagates `blayout`/`slayout` kwargs when the result type carries a TileView.
+On both backends, the ordinary-data AIV push side (V→C) inserts a `tile.move` before `tpush_to_aic` to convert the source tile into the required fractal layout. The `tile.move` helper (`CreateMove`) propagates `blayout`/`slayout` kwargs when the result type carries a TileView. Ascend950 MX scales use the dedicated row/row carrier described below.
 
-### Hand-written pipes and the MX-scale limitation
+### Hand-written pipes get the same adapter
 
 The rule above describes the boundary-move path, which only sees the pipes this pass
 builds while expanding an InCore function. A pipe authored directly (`pl.reserve_buffer`,
@@ -128,19 +137,18 @@ it. On a backend where `RequiresVtoCFractalAdapt()` holds, such a push would shi
 ND tile into a FIFO the cube reads as fractal, scattering every element of the popped
 tile.
 
-`AdaptManualVtoCPush` closes that gap for the existing non-MX data-tile paths. It runs as
-the pass's final phase over **every** AIV function the pass emits, including pure-vector
-InCore bodies converted to AIV and the AIV half of a mixed body. It preserves the original
-push kwargs — dropping `id` would collapse a multi-pipe program onto a single FIFO — and
-consults `RequiresVtoCFractalAdapt()` only when a supported manual push is encountered.
+`AdaptManualVtoCPush` closes that gap. It runs as the pass's final phase over **every**
+AIV function the pass emits, including pure-vector InCore bodies converted to AIV and the
+AIV half of a mixed body. Ordinary data keeps the fixed cube-side Mat transfer view.
+For MX, the pass resolves the AIV import to its AIC reserve and pairs V2C operations by pipe
+`id` and occurrence order, so each push is planned from its actual consumer `tpop` contract.
+Missing peers, ambiguous initializers, mismatched push/pop counts or splits, and undersized
+slots are rejected instead of guessing a layout.
 
-This phase does not pair a hand-written push with its consumer `tpop`, so it cannot safely
-derive an MX-scale carrier. A hand-written `tile.tpush_to_aic` whose source has FP8E8M0
-dtype is rejected instead of being silently rewritten to NZ. Use the automatic mixed-kernel
-boundary described below, or stage the scale through GM. Compiler-generated MX pushes
-carry a temporary internal marker, arrive
-with their carrier already planned from the boundary destination, and have the marker
-removed by this final phase.
+The rewrite applies to FP8E8M0 MX scales as well as ordinary data tiles, preserves the
+original push kwargs and attrs (including `id`), and is idempotent: a push already staged
+into the boundary view is left unchanged. The backend capability is consulted only after a
+manual V→C push is encountered.
 
 ### GM-mediated cross-lane dependencies
 
@@ -180,13 +188,21 @@ When cross-core directions use different tile sizes, the pass picks `max(all obs
 ### MX scale V2C transport
 
 On Ascend950, a mixed `quant_mx` → `matmul_mx` path transports both results over
-V2C. A matching row/row scale is pushed directly. A col/col B-side scale uses a
-zero-copy `tile.transpose_view` for the physical row/row push, while the AIC
-`tpop` retains the public col/col logical shape and layout. This support applies
-to compiler-generated boundaries only; hand-written MX-scale V2C pipes are
-rejected as described above. The physical ND push also requires the final
-dimension to be fully valid; the pass reports an internal error if that
-invariant is violated.
+V2C. FP8E8M0 fractal-32 scales never use the NZ TINSERT path. A full-valid
+logical row/row scale is pushed directly. A logical col/col scale takes the
+official, zero-copy `tile.transpose_view` after any carrier preparation,
+producing a row/row carrier with the physically transposed shape. If producer
+and consumer logical layouts differ, a real Vec→Vec `tile.move` converts to the
+consumer layout before that carrier step.
+
+The AIC `tpop` keeps the consumer's public logical shape, layout, and
+`valid_shape`. For a partial logical scale, the producer transports the full
+physical box so the ND insert is contiguous and 32-byte aligned. The pass first
+materializes a private Vec carrier, then widens only that carrier with
+`tile.set_validshape`; this keeps slice/reshape views legal and leaves the
+original logical scale metadata unchanged. The consumer still ignores padding
+outside its original logical valid region. The carrier's full byte size must fit
+the paired pipe's `slot_size`.
 
 ### Overriding the slot count (`slot_num`)
 
@@ -319,7 +335,9 @@ Phase 2 — Expand each InCore function F:
       - Ascend950: Left→NZ, Right→ZN, Mat/Vec→preserve
       - Ascend910B: Left→NZ, Right→NZ (Mat only supports NZ), Mat/Vec→preserve
   6. Repair loop-carried state on both bodies
-     - Strip dead iter_args whose carried values are unused on this side
+     - Strip dead iter_args whose carried values are unused on this side —
+       "used" closes over the loop's own yield, so a carry read only to feed
+       another live slot (a multi-entry FIFO rotation) stays alive
      - Pull back missing init-value definitions for surviving iter_args
      - Rewrite dangling yields to identity yields when a branch-local value was stripped
      - Remap dangling tile.store result vars (SSA versions stripped by AIC-side splitting) to the corresponding output parameter
@@ -378,6 +396,14 @@ this pass; no call attributes carry placement. See
 **Nested structure handling**: ForStmt, IfStmt, and WhileStmt containing mixed ops are duplicated into both AIC and AIV bodies with recursively pruned contents.
 
 **Loop-state repair after splitting**: mixed-loop control flow is intentionally preserved during body construction, which can leave one side with extra iter_args, missing init-value definitions, or yields that reference stripped branch-local values. The pass repairs those cases before DCE, then normalizes loop-carried state once more after DCE because dead shared aliases can disappear and make an iter_arg removable only at that stage. A final DCE pass cleans up any init-value chains that become dead after the second strip.
+
+**Which carries count as live**: an iter_arg read only by the loop's own trailing
+yield is still live when the slot it feeds is live — that is exactly the shape of
+a multi-entry FIFO, whose entry `N` is read nowhere but the yield that rotates it
+into entry `N-1`. Liveness therefore closes over the yield instead of being read
+off the body alone, and the strip asserts that no surviving yield value names a
+carry it just dropped. Dropping such a carry would leave a free Var that no later
+pass rejects and PTO codegen reports as "no MLIR mapping for MemRef base ...".
 
 **Group wrapper param-returns**: a newly created Group wrapper
 returns its own parameters when every return position traces to a param
@@ -524,6 +550,11 @@ class After:
         out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
         return self.compute_group(x, y, out_0)  # unchanged
 ```
+
+Loop initializer repair tracks lexical visibility: enclosing definitions, parameters,
+loop variables, carries and pending cross-core remaps remain available in nested
+bodies. It restores only missing producers; compound statements export only their
+result variables. Branch-local bindings never become visible to sibling branches.
 
 ## Implementation
 

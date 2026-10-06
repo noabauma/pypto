@@ -70,7 +70,11 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   Register(IRProperty::IterArgCarryClassified, CreateIterArgCarryClassifiedPropertyVerifier);
   Register(IRProperty::CallDirectionsResolved, CreateCallDirectionsResolvedPropertyVerifier);
   Register(IRProperty::TileTypeCoherence, CreateTileTypeCoherencePropertyVerifier);
+  Register(IRProperty::BufferIR, CreateBufferIRPropertyVerifier);
+  Register(IRProperty::TileStorageLegalized, CreateTileStorageLegalizedPropertyVerifier);
+  Register(IRProperty::TileStorageAllocated, CreateTileStorageAllocatedPropertyVerifier);
   Register(IRProperty::AccToGmStoreValid, CreateAccToGmStoreValidPropertyVerifier);
+  Register(IRProperty::FixpipeEpilogueValid, CreateFixpipeEpilogueValidPropertyVerifier);
   Register(IRProperty::AccCompactValid, CreateAccCompactValidPropertyVerifier);
   // AtomicAddDtypeValid: an atomic-add into a bf16 GM destination is A2/A3-only
   // (BackendHandler::SupportsBf16AtomicAdd). Decidable on the user's own IR, so

@@ -25,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -119,6 +120,84 @@ bool SamePhysicalWindow(const MemRefPtr& lhs, const MemRefPtr& rhs) {
 // and the complete retargeting analysis remains O(N log N).
 // ============================================================================
 
+// One collection and a monotonically increasing suffix avoid repeated name
+// scans when fanout transfers share a source or reconciliation runs after reuse.
+class StorageNameSupply : public IRVisitor {
+ public:
+  void Collect(const StmtPtr& body, const std::vector<VarPtr>& parameters) {
+    for (const auto& parameter : parameters) VisitVarLike_(parameter);
+    VisitStmt(body);
+  }
+  std::string Fresh(const std::string& prefix) {
+    std::string result;
+    do {
+      result = prefix + std::to_string(counter_++);
+    } while (!names_.insert(result).second);
+    return result;
+  }
+
+ protected:
+  void VisitVarLike_(const VarPtr& value) override {
+    names_.insert(value->name_hint_);
+    if (auto memref = GetTypeMemRef(value->GetType()); memref && *memref && (*memref)->base_) {
+      names_.insert((*memref)->base_->name_hint_);
+    }
+  }
+  void VisitExpr_(const IterArgPtr& value) override { VisitVarLike_(value); }
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    IRVisitor::VisitStmt_(loop);
+  }
+  void VisitStmt_(const WhileStmtPtr& loop) override {
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    IRVisitor::VisitStmt_(loop);
+  }
+
+ private:
+  std::set<std::string> names_;
+  size_t counter_ = 0;
+};
+
+// Cache each carry at its binding, including unchanged carries. The general
+// mutator removes these mappings on loop exit; repeated body uses then remain
+// constant-time instead of expanding nested initializer chains.
+class StorageBoundaryMutator : public IRMutator {
+ protected:
+  ExprPtr VisitExpr_(const IterArgPtr& argument) override {
+    const auto* context = PassContext::Current();
+    if (context == nullptr || !context->GetEnableBufferIR()) return IRMutator::VisitExpr_(argument);
+    auto found = var_remap_.find(argument.get());
+    if (found != var_remap_.end()) return found->second;
+    auto result = IRMutator::VisitExpr_(argument);
+    var_remap_[argument.get()] = result;
+    return result;
+  }
+};
+
+std::pair<VarPtr, StmtPtr> CreateStorageMove(const VarPtr& source, const MemRefPtr& target_memref,
+                                             std::optional<MemorySpace> target_memory,
+                                             const std::function<ExprPtr(const ExprPtr&)>& visit_expr,
+                                             const std::string& name) {
+  INTERNAL_CHECK_SPAN(target_memory.has_value(), source->span_)
+      << "Internal error: target TileType must have memory_space for tile.move";
+  auto source_tile = GetTileTypeWithMemRef(source->GetType());
+  INTERNAL_CHECK_SPAN(source_tile, source->span_)
+      << "Internal error: YieldFixup tile.move source must be a TileType with MemRef";
+  INTERNAL_CHECK_SPAN(
+      !(source_tile->GetMemorySpace() == MemorySpace::Acc && target_memory.value() == MemorySpace::Acc),
+      source->span_)
+      << "Internal error: MemoryReuse cannot reconcile divergent L0C accumulator buffers with "
+         "tile.move; accumulator control-flow values must be coalesced before YieldFixup.";
+  auto& op_reg = OpRegistry::GetInstance();
+  std::vector<std::pair<std::string, std::any>> kwargs = {{"target_memory", std::any(target_memory.value())}};
+  auto move_call = op_reg.Create("tile.move", {source}, kwargs, source->span_);
+  auto moved_type =
+      CloneTypeWithMemRefAndRemapExprs(source->GetType(), target_memref, visit_expr, target_memory);
+  auto moved_var = std::make_shared<Var>(name, moved_type, source->span_);
+  auto move_stmt = std::make_shared<AssignStmt>(moved_var, move_call, source->span_);
+  return {moved_var, move_stmt};
+}
+
 /// Describes where a TileType Var is defined.
 struct VarDef {
   enum Kind { kAssign, kIfReturn, kForReturn, kIterArg, kUnknown };
@@ -207,7 +286,9 @@ class DefMapVisitor : public IRVisitor {
     VisitExpr(op->start_);
     VisitExpr(op->stop_);
     VisitExpr(op->step_);
-    for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg);
+    for (const auto& iter_arg : op->iter_args_) {
+      VisitExpr(buffer_storage_ ? iter_arg->initValue_ : iter_arg);
+    }
 
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
       auto ia = op->iter_args_[i];
@@ -239,6 +320,25 @@ class DefMapVisitor : public IRVisitor {
     for_stack_.pop_back();
   }
 
+  void VisitExpr_(const IterArgPtr& argument) override {
+    if (buffer_storage_) {
+      VisitVarLike_(argument);
+    } else {
+      IRVisitor::VisitExpr_(argument);
+    }
+  }
+
+  void VisitStmt_(const WhileStmtPtr& loop) override {
+    if (!buffer_storage_) {
+      IRVisitor::VisitStmt_(loop);
+      return;
+    }
+    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
+    VisitExpr(loop->condition_);
+    VisitStmt(loop->body_);
+    for (const auto& result : loop->return_vars_) VisitExpr(result);
+  }
+
   void VisitStmt_(const InCoreScopeStmtPtr& op) override { VisitStmt(op->body_); }
   void VisitStmt_(const ClusterScopeStmtPtr& op) override { VisitStmt(op->body_); }
   void VisitStmt_(const HierarchyScopeStmtPtr& op) override { VisitStmt(op->body_); }
@@ -250,6 +350,7 @@ class DefMapVisitor : public IRVisitor {
   }
 
  private:
+  const bool buffer_storage_ = PassContext::Current() && PassContext::Current()->GetEnableBufferIR();
   StmtPtr current_stmt_;
   std::vector<ForStmtPtr> for_stack_;
   size_t next_order_ = 0;
@@ -266,6 +367,10 @@ class ReverseBranchOrderVisitor : public IRVisitor {
   void Run(const StmtPtr& body) { VisitStmt(body); }
 
  protected:
+  // Expressions contain no lexical statements; in particular, do not expand
+  // an IterArg's initializer tree while computing statement-only numbering.
+  void VisitExpr(const ExprPtr&) override {}
+
   void VisitStmt(const StmtPtr& stmt) override {
     if (!stmt) return;
     stmt_order.emplace(stmt.get(), next_order_++);
@@ -299,6 +404,15 @@ class ExprReadBaseCollector : public IRVisitor {
     IRVisitor::VisitVarLike_(var);
   }
 
+  void VisitExpr_(const IterArgPtr& argument) override {
+    const auto* context = PassContext::Current();
+    if (context && context->GetEnableBufferIR()) {
+      VisitVarLike_(argument);
+    } else {
+      IRVisitor::VisitExpr_(argument);
+    }
+  }
+
   void VisitStmt_(const AssignStmtPtr& op) override {
     // Skip op->var_ — the LHS is a definition, not a read.
     if (op->value_) VisitExpr(op->value_);
@@ -310,7 +424,7 @@ class ExprReadBaseCollector : public IRVisitor {
 /// and is also after the lower bound in the reverse ordering.
 class ReachableEventIndex {
  public:
-  void Build(std::vector<std::pair<size_t, size_t>> events) {
+  void Build(std::vector<std::pair<size_t, size_t>> events, bool active = true) {
     if (events.empty()) return;
     std::sort(events.begin(), events.end());
     events.erase(std::unique(events.begin(), events.end()), events.end());
@@ -320,10 +434,21 @@ class ReachableEventIndex {
     max_reverse_.assign(size_ * 2, 0);
     for (size_t i = 0; i < events.size(); ++i) {
       primary_.push_back(events[i].first);
-      max_reverse_[size_ + i] = events[i].second + 1;
+      max_reverse_[size_ + i] = active ? events[i].second + 1 : 0;
     }
     for (size_t i = size_; i-- > 1;) {
       max_reverse_[i] = std::max(max_reverse_[i * 2], max_reverse_[i * 2 + 1]);
+    }
+  }
+
+  // Activate observations in logical-definition order for loop-entry queries.
+  void Activate(size_t primary, size_t reverse) {
+    size_t node = size_ + static_cast<size_t>(std::lower_bound(primary_.begin(), primary_.end(), primary) -
+                                              primary_.begin());
+    max_reverse_[node] = std::max(max_reverse_[node], reverse + 1);
+    while (node > 1) {
+      node /= 2;
+      max_reverse_[node] = std::max(max_reverse_[node * 2], max_reverse_[node * 2 + 1]);
     }
   }
 
@@ -434,6 +559,242 @@ bool IsA5Target() {
 
 bool IsA5Prelu(const CallPtr& call) { return IsOp(call, "tile.prelu") && IsA5Target(); }
 
+/// Index old-value observations before selecting private loop-entry storage.
+/// An observation through a handle defined before the loop requires isolation.
+/// An observation can recur only in an enclosing loop entered after its
+/// logical definition. Index those loop intervals without walking ancestors.
+/// The fixed walk and indexed version queries cost O(N log N), including fanout.
+class LoopInputIsolation : public IRVisitor {
+ public:
+  std::map<VarPtr, TypePtr> rewrites;
+  std::map<const IterArg*, VarPtr> initializers;
+  std::map<const Stmt*, std::vector<StmtPtr>> entries;
+  std::vector<StmtPtr> allocations;
+
+  void Plan(const StmtPtr& body, const std::vector<VarPtr>& parameters) {
+    names_.Collect(body, parameters);
+    ReverseBranchOrderVisitor reverse;
+    reverse.Run(body);
+    reverse_order_ = std::move(reverse.stmt_order);
+    for (const auto& parameter : parameters) {
+      if (auto tile = GetTileTypeWithMemRef(parameter->GetType())) {
+        incoming_bases_.insert(GetDefinedMemRef(tile)->base_.get());
+      }
+    }
+    VisitStmt(body);
+    struct Observation {
+      const Var* base;
+      size_t position;
+      size_t reverse;
+      size_t definition;
+    };
+    std::vector<Observation> observations;
+    std::map<const Var*, std::vector<std::pair<size_t, size_t>>> reachable_events;
+    std::map<const Var*, std::vector<std::pair<size_t, size_t>>> recurring_events;
+    for (const auto& [var, loop] : recurring_reads_) {
+      const auto* base = GetDefinedMemRef(GetTileTypeWithMemRef(var->GetType()))->base_.get();
+      recurring_events[base].emplace_back(positions_.at(loop), loop_ends_.at(loop));
+    }
+    for (const auto& [position, var] : reads_) {
+      const auto tile = GetTileTypeWithMemRef(var->GetType());
+      auto definition = definitions_.find(var.get());
+      const auto* base = GetDefinedMemRef(tile)->base_.get();
+      const size_t version = definition == definitions_.end() ? 0 : definition->second;
+      const size_t reverse = read_reverse_.at(position);
+      reachable_events[base].emplace_back(position, reverse);
+      observations.push_back({base, position, reverse, version});
+    }
+    for (auto& [base, values] : recurring_events) recurring_indexes_[base].Build(std::move(values));
+    for (auto& [base, values] : reachable_events) reachable_indexes_[base].Build(std::move(values), false);
+    std::sort(observations.begin(), observations.end(),
+              [](const auto& a, const auto& b) { return a.definition < b.definition; });
+    size_t next = 0;
+    for (const auto& loop : loops_) {
+      // The preorder loop sweep activates only handles naming older values.
+      // A range maximum then tests both branch orderings in O(log N).
+      while (next < observations.size() && observations[next].definition < positions_.at(loop.get())) {
+        const auto& event = observations[next++];
+        reachable_indexes_[event.base].Activate(event.position, event.reverse);
+      }
+      if (auto for_loop = As<ForStmt>(loop)) PlanLoop(for_loop);
+      if (auto while_loop = As<WhileStmt>(loop)) PlanLoop(while_loop);
+    }
+  }
+
+ protected:
+  void VisitStmt(const StmtPtr& statement) override {
+    auto saved = current_;
+    const auto saved_reverse = current_reverse_;
+    current_reverse_ = reverse_order_.at(statement.get()) + 1;
+    current_ = ++order_;
+    positions_[statement.get()] = current_;
+    IRVisitor::VisitStmt(statement);
+    current_ = saved;
+    current_reverse_ = saved_reverse;
+  }
+  void VisitStmt_(const AssignStmtPtr& statement) override {
+    auto source = AsVarLike(statement->value_);
+    if (auto call = As<Call>(statement->value_); call && call->op_ && !call->args_.empty() &&
+                                                 op_predicates::IsBufferAliasingViewOp(call->op_->name_)) {
+      source = AsVarLike(call->args_[0]);
+    }
+    if (source && GetTileTypeWithMemRef(source->GetType())) {
+      // Metadata views do not read data. Their later readers observe the same
+      // logical version, including a view created inside a loop from old input.
+      auto origin = definitions_.find(source.get());
+      definitions_[statement->var_.get()] = origin == definitions_.end() ? 0 : origin->second;
+      return;
+    }
+    definitions_[statement->var_.get()] = current_;
+    VisitExpr(statement->value_);
+  }
+  void VisitStmt_(const IfStmtPtr& branch) override {
+    VisitExpr(branch->condition_);
+    VisitStmt(branch->then_body_);
+    if (branch->else_body_) VisitStmt(*branch->else_body_);
+    for (const auto& result : branch->return_vars_) definitions_[result.get()] = ++order_;
+  }
+  void VisitStmt_(const ForStmtPtr& loop) override {
+    VisitExpr(loop->start_);
+    VisitExpr(loop->stop_);
+    VisitExpr(loop->step_);
+    VisitLoop(loop);
+  }
+  void VisitStmt_(const WhileStmtPtr& loop) override { VisitLoop(loop); }
+  void VisitExpr_(const IterArgPtr& value) override { VisitVarLike_(value); }
+  void VisitVarLike_(const VarPtr& value) override {
+    if (GetTileTypeWithMemRef(value->GetType())) {
+      reads_.emplace_back(current_, value);
+      read_reverse_[current_] = current_reverse_;
+      const auto definition = definitions_.find(value.get());
+      const size_t version = definition == definitions_.end() ? 0 : definition->second;
+      // The stack is ordered by header position. The first header after the
+      // definition is the outermost loop that can repeat this same value's read.
+      const auto loop =
+          std::upper_bound(loop_stack_.begin(), loop_stack_.end(), version,
+                           [](size_t position, const auto& entry) { return position < entry.first; });
+      if (loop != loop_stack_.end()) recurring_reads_.emplace_back(value, loop->second);
+    }
+  }
+
+ private:
+  template <typename LoopPtr>
+  void VisitLoop(const LoopPtr& loop) {
+    loops_.push_back(loop);
+    for (const auto& argument : loop->iter_args_) {
+      VisitExpr(argument->initValue_);
+      definitions_[argument.get()] = current_;
+    }
+    // Initializers execute once at entry, outside this loop's recurrence.
+    loop_stack_.emplace_back(positions_.at(loop.get()), loop.get());
+    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) {
+      // Separate condition reads from initializer reads at the loop header.
+      current_ = ++order_;
+      VisitExpr(loop->condition_);
+    }
+    VisitStmt(loop->body_);
+    loop_stack_.pop_back();
+    loop_ends_[loop.get()] = order_;
+    for (const auto& result : loop->return_vars_) definitions_[result.get()] = ++order_;
+  }
+
+  template <typename LoopPtr>
+  void PlanLoop(const LoopPtr& loop) {
+    const auto position = positions_.at(loop.get());
+    std::set<size_t> isolate;
+    std::map<const Var*, std::vector<std::pair<int64_t, size_t>>> windows;
+    std::set<const Var*> unknown_bases;
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+      const auto& initial = loop->iter_args_[i]->initValue_;
+      auto tile = GetTileTypeWithMemRef(initial->GetType());
+      if (!tile) continue;
+      const auto memref = GetDefinedMemRef(tile);
+      const auto* base = memref->base_.get();
+      const auto reachable = reachable_indexes_.find(base);
+      const auto recurring = recurring_indexes_.find(base);
+      // Recurrence intervals use (loop begin, loop end) in the range-maximum
+      // index: some begin <= position must have end >= position. A read outside
+      // all such loops cannot observe this carry on a later iteration.
+      const bool nested_observation =
+          recurring != recurring_indexes_.end() && recurring->second.HasAfter(0, position, position - 1);
+      if (incoming_bases_.count(base) != 0 || nested_observation ||
+          (reachable != reachable_indexes_.end() &&
+           reachable->second.HasAfter(position + 1, order_, reverse_order_.at(loop.get())))) {
+        isolate.insert(i);
+      }
+      auto offset = As<ConstInt>(memref->byte_offset_);
+      windows[base].emplace_back(offset ? offset->value_ : 0, i);
+      if (!offset) unknown_bases.insert(base);
+    }
+    for (auto& [base, ranges] : windows) {
+      if (ranges.size() < 2) continue;
+      if (unknown_bases.count(base) != 0) {
+        for (const auto& [offset, index] : ranges) {
+          (void)offset;
+          isolate.insert(index);
+        }
+        continue;
+      }
+      std::sort(ranges.begin(), ranges.end());
+      __int128 end = 0;
+      size_t owner = ranges.front().second;
+      bool first = true;
+      for (const auto& [offset, index] : ranges) {
+        auto tile = GetTileTypeWithMemRef(loop->iter_args_[index]->initValue_->GetType());
+        if (!first && offset < end) {
+          isolate.insert(owner);
+          isolate.insert(index);
+        }
+        const auto next_end = static_cast<__int128>(offset) + GetDefinedMemRef(tile)->size_;
+        if (first || next_end > end) {
+          end = next_end;
+          owner = index;
+        }
+        first = false;
+      }
+    }
+    for (const auto index : isolate) {
+      const auto& argument = loop->iter_args_[index];
+      auto source = AsVarLike(argument->initValue_);
+      CHECK_SPAN(source, loop->span_) << "Buffer IR loop initializers must be storage variables";
+      const auto tile = GetTileTypeWithMemRef(source->GetType());
+      const auto memory = tile->GetMemorySpace();
+      CHECK_SPAN(memory && IsTileMoveEverSupported(*memory, *memory), loop->span_)
+          << "Buffer IR cannot preserve an independently live loop input without a same-space copy; "
+             "produce an independent initial tile for this carry";
+      auto base = std::make_shared<Var>(names_.Fresh("mem_carry_input_"), GetPtrType(), source->span_);
+      auto memref = std::make_shared<MemRef>(base, int64_t{0}, GetDefinedMemRef(tile)->size_, source->span_);
+      auto [initial, transfer] = CreateStorageMove(
+          source, memref, memory, [](const ExprPtr& e) { return e; }, names_.Fresh("carry_input_"));
+      allocations.push_back(CreateAllocStatement(memref, *memory));
+      entries[loop.get()].push_back(transfer);
+      initializers[argument.get()] = initial;
+      rewrites[argument] = CloneTypeWithMemRef(argument->GetType(), memref, memory);
+      if (index < loop->return_vars_.size()) {
+        const auto& result = loop->return_vars_[index];
+        rewrites[result] = CloneTypeWithMemRef(result->GetType(), memref, memory);
+      }
+    }
+  }
+
+  size_t order_ = 0;
+  size_t current_ = 0;
+  size_t current_reverse_ = 0;
+  std::map<const Stmt*, size_t> reverse_order_;
+  std::map<size_t, size_t> read_reverse_;
+  std::map<const Var*, ReachableEventIndex> reachable_indexes_;
+  std::vector<std::pair<size_t, const Stmt*>> loop_stack_;
+  std::map<const Stmt*, size_t> loop_ends_;
+  std::vector<std::pair<VarPtr, const Stmt*>> recurring_reads_;
+  std::map<const Var*, ReachableEventIndex> recurring_indexes_;
+  StorageNameSupply names_;
+  std::map<const Stmt*, size_t> positions_;
+  std::map<const Var*, size_t> definitions_;
+  std::vector<std::pair<size_t, VarPtr>> reads_;
+  std::vector<StmtPtr> loops_;
+  std::set<const Var*> incoming_bases_;
+};
+
 /// Plans top-down retypes. Produces (old Var -> new Type) map.
 class TopDownRetargeter {
  public:
@@ -499,6 +860,23 @@ class TopDownRetargeter {
     return std::move(rewrites_);
   }
 
+  /// Give divergent branch results independent destinations before planning.
+  /// Direct, unaliased branch-local producers may write these fresh destinations;
+  /// the shared YieldFixup materializes the remaining arm transfers afterwards.
+  std::map<VarPtr, TypePtr> CanonicalizeBranchStorage(const StmtPtr& func_body,
+                                                      std::vector<StmtPtr>* allocations) {
+    BuildAnalysis(func_body, /*index_branch_storage=*/true);
+    // InitMemRef clears MemRef::is_pinned_; the hoisted alloc then carries the
+    // authoritative declaration contract. Preserve those output bindings.
+    if (auto body = As<SeqStmts>(func_body)) {
+      for (const auto& stmt : body->stmts_) {
+        if (auto base = GetPinnedAllocBase(stmt)) pinned_branch_bases_.insert(base.get());
+      }
+    }
+    VisitBranchStorage(func_body, allocations);
+    return std::move(rewrites_);
+  }
+
  private:
   struct RewriteJournalEntry {
     VarPtr var;
@@ -541,8 +919,11 @@ class TopDownRetargeter {
   std::map<VarPtr, TypePtr> rewrites_;
   std::vector<RewriteJournalEntry> rewrite_journal_;
   std::set<VarPtr> visiting_;  // cycle guard
+  std::map<const Var*, size_t> storage_handle_counts_;
+  std::set<const Var*> pinned_branch_bases_;
+  uint64_t branch_storage_counter_ = 0;
 
-  void BuildAnalysis(const StmtPtr& func_body) {
+  void BuildAnalysis(const StmtPtr& func_body, bool index_branch_storage = false) {
     DefMapVisitor def_v;
     def_v.Run(func_body);
     defs_ = std::move(def_v.defs);
@@ -556,6 +937,108 @@ class TopDownRetargeter {
     reverse_stmt_end_order_ = std::move(reverse_v.stmt_end_order);
     BuildAliasFamilies();
     BuildAccessIndexes(def_v.reads, def_v.writes);
+    if (!index_branch_storage) return;
+
+    // Count distinct storage handles once, including incoming handles with no
+    // local definition. If-phi handles are consumers of branch storage rather
+    // than independently observable aliases. Other aliases conservatively block
+    // producer retargeting. This fixed walk avoids per-phi subtree/use scans.
+    std::set<VarPtr> counted;
+    auto count_storage = [&](const VarPtr& var) {
+      if (!counted.insert(var).second) return;
+      auto def = defs_.find(var);
+      if (def != defs_.end() && def->second.kind == VarDef::kIfReturn) return;
+      auto tile = GetTileTypeWithMemRef(var->GetType());
+      if (tile) ++storage_handle_counts_[GetDefinedMemRef(tile)->base_.get()];
+    };
+    for (const auto& [var, def] : defs_) {
+      (void)def;
+      count_storage(var);
+    }
+    for (const auto& [stmt, vars] : def_v.reads) {
+      (void)stmt;
+      for (const auto& var : vars) count_storage(var);
+    }
+  }
+
+  void RetargetBranchProducer(const VarPtr& var, const StmtPtr& branch, const MemRefPtr& target,
+                              std::optional<MemorySpace> memory) {
+    auto def = defs_.find(var);
+    if (def == defs_.end() || def->second.kind != VarDef::kAssign ||
+        !IsInside(def->second.definition_stmt, branch) || rewrites_.count(var) != 0) {
+      return;
+    }
+    auto tile = GetTileTypeWithMemRef(var->GetType());
+    if (!tile || pinned_branch_bases_.count(GetDefinedMemRef(tile)->base_.get()) != 0 ||
+        storage_handle_counts_[GetDefinedMemRef(tile)->base_.get()] != 1) {
+      return;
+    }
+    auto assign = As<AssignStmt>(def->second.assign_stmt);
+    auto call = assign ? As<Call>(assign->value_) : nullptr;
+    const auto& registry = OpRegistry::GetInstance();
+    if (!call || !call->op_ || !registry.IsRegistered(call->op_->name_)) return;
+    const auto& entry = registry.GetEntry(call->op_->name_);
+    // Reusing an input, including a metadata view, is an existing storage
+    // contract. Do not walk that producer chain onto a fresh phi allocation.
+    if (entry.OutputMemoryInheritsInput() ||
+        op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size()).has_value()) {
+      return;
+    }
+    // The target is freshly allocated and the producer is branch-local, so it
+    // has no pre-existing live contents. Retain every operation-legality check.
+    RetargetAssign(var, def->second, target, memory, /*check_liveness=*/false);
+  }
+
+  void VisitBranchStorage(const StmtPtr& stmt, std::vector<StmtPtr>* allocations) {
+    if (auto seq = As<SeqStmts>(stmt)) {
+      for (const auto& child : seq->stmts_) VisitBranchStorage(child, allocations);
+    } else if (auto loop = As<ForStmt>(stmt)) {
+      VisitBranchStorage(loop->body_, allocations);
+    } else if (auto loop = As<WhileStmt>(stmt)) {
+      VisitBranchStorage(loop->body_, allocations);
+    } else if (auto scope = As<ScopeStmt>(stmt)) {
+      VisitBranchStorage(scope->body_, allocations);
+    } else if (auto branch = As<IfStmt>(stmt)) {
+      VisitBranchStorage(branch->then_body_, allocations);
+      const auto else_body = branch->else_body_;
+      if (else_body) VisitBranchStorage(*else_body, allocations);
+      auto then_yield = transform_utils::GetLastYieldStmt(branch->then_body_);
+      auto else_yield = else_body ? transform_utils::GetLastYieldStmt(*else_body) : nullptr;
+      for (size_t i = 0; i < branch->return_vars_.size(); ++i) {
+        auto result = branch->return_vars_[i];
+        auto result_tile = CurrentTileType(result);
+        if (!result_tile) continue;
+        CHECK_SPAN(else_body.has_value() && then_yield && else_yield && i < then_yield->value_.size() &&
+                       i < else_yield->value_.size(),
+                   branch->span_)
+            << "Buffer IR storage legalization requires both arms to yield every tile result";
+        auto then_var = AsVarLike(then_yield->value_[i]);
+        auto else_var = AsVarLike(else_yield->value_[i]);
+        auto then_tile = then_var ? CurrentTileType(then_var) : nullptr;
+        auto else_tile = else_var ? CurrentTileType(else_var) : nullptr;
+        CHECK_SPAN(then_tile && else_tile, branch->span_)
+            << "Buffer IR storage legalization requires tile branch yields to be storage variables";
+        auto then_memref = GetDefinedMemRef(then_tile);
+        auto else_memref = GetDefinedMemRef(else_tile);
+        if (SamePhysicalWindow(then_memref, else_memref)) {
+          PlanRewrite(result, then_memref, then_tile->GetMemorySpace());
+          continue;
+        }
+        auto memory = result_tile->GetMemorySpace();
+        CHECK_SPAN(memory.has_value() && *memory != MemorySpace::Acc, branch->span_)
+            << "Buffer IR storage legalization requires divergent Acc branch results to be "
+               "coalesced; Acc-to-Acc transfers are unsupported";
+        auto base = std::make_shared<Var>("mem_branch_result_" + std::to_string(branch_storage_counter_++),
+                                          GetPtrType(), result->span_);
+        const auto size =
+            std::max({GetDefinedMemRef(result_tile)->size_, then_memref->size_, else_memref->size_});
+        auto target = std::make_shared<MemRef>(base, static_cast<int64_t>(0), size, result->span_);
+        allocations->push_back(CreateAllocStatement(target, *memory));
+        PlanRewrite(result, target, memory);
+        RetargetBranchProducer(then_var, branch->then_body_, target, memory);
+        RetargetBranchProducer(else_var, *else_body, target, memory);
+      }
+    }
   }
 
   static size_t FindSet(std::vector<size_t>& parent, size_t value) {
@@ -1437,7 +1920,12 @@ class TopDownRetargeter {
 /// Applies planned retypes to the IR.
 class RetypeApplier : public IRMutator {
  public:
-  explicit RetypeApplier(std::map<VarPtr, TypePtr> rewrites) : rewrites_(std::move(rewrites)) {}
+  explicit RetypeApplier(std::map<VarPtr, TypePtr> rewrites,
+                         std::map<const IterArg*, VarPtr> initializers = {},
+                         std::map<const Stmt*, std::vector<StmtPtr>> entries = {})
+      : rewrites_(std::move(rewrites)),
+        initializers_(std::move(initializers)),
+        entries_(std::move(entries)) {}
 
   ExprPtr VisitExpr_(const VarPtr& op) override {
     auto it = var_substitution_.find(op);
@@ -1566,30 +2054,91 @@ class RetypeApplier : public IRMutator {
     return IRMutator::VisitStmt_(op);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    // Pre-register the IterArg's TileType retype so body references to the
-    // IterArg are substituted via VisitExpr_(IterArgPtr). The init value
-    // recursion is handled inside VisitExpr_(IterArgPtr).
-    for (const auto& ia : op->iter_args_) {
-      auto var_key = std::static_pointer_cast<const Var>(ia);
-      auto rit = rewrites_.find(var_key);
-      if (rit != rewrites_.end()) {
-        auto new_iter_arg = std::make_shared<IterArg>(ia->name_hint_, rit->second, ia->initValue_, ia->span_);
-        var_substitution_[var_key] = new_iter_arg;
+  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return RetypeLoop(op); }
+  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return RetypeLoop(op); }
+
+  template <typename LoopPtr>
+  StmtPtr RetypeLoop(const LoopPtr& op) {
+    const auto* context = PassContext::Current();
+    if (context == nullptr || !context->GetEnableBufferIR()) {
+      // Pre-register the IterArg's TileType retype so body references to the
+      // IterArg are substituted via VisitExpr_(IterArgPtr). The init value
+      // recursion is handled inside VisitExpr_(IterArgPtr).
+      for (const auto& ia : op->iter_args_) {
+        auto var_key = std::static_pointer_cast<const Var>(ia);
+        auto rit = rewrites_.find(var_key);
+        if (rit != rewrites_.end()) {
+          auto new_iter_arg =
+              std::make_shared<IterArg>(ia->name_hint_, rit->second, ia->initValue_, ia->span_);
+          var_substitution_[var_key] = new_iter_arg;
+        }
+      }
+      for (const auto& rv : op->return_vars_) {
+        auto rit = rewrites_.find(rv);
+        if (rit != rewrites_.end()) {
+          var_substitution_[rv] = std::make_shared<Var>(rv->name_hint_, rit->second, rv->span_);
+        }
+      }
+      return IRMutator::VisitStmt_(op);
+    }
+    std::vector<StmtPtr> prefix;
+    if (auto entry = entries_.find(op.get()); entry != entries_.end()) {
+      for (const auto& transfer : entry->second) prefix.push_back(VisitStmt(transfer));
+    }
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      const auto& argument = op->iter_args_[i];
+      auto replacement = initializers_.find(argument.get());
+      auto initial =
+          VisitExpr(replacement == initializers_.end() ? argument->initValue_ : replacement->second);
+      auto argument_type = argument->GetType();
+      if (auto found = rewrites_.find(argument); found != rewrites_.end()) {
+        argument_type = found->second;
+      }
+      auto initial_tile = GetTileTypeWithMemRef(initial->GetType());
+      auto argument_tile = GetTileTypeWithMemRef(argument_type);
+      if (initial_tile && argument_tile &&
+          !SamePhysicalWindow(GetDefinedMemRef(initial_tile), GetDefinedMemRef(argument_tile))) {
+        argument_type = CloneTypeWithMemRef(argument_type, GetDefinedMemRef(initial_tile),
+                                            initial_tile->GetMemorySpace());
+      }
+      if (argument_type != argument->GetType() || initial != argument->initValue_) {
+        auto updated =
+            std::make_shared<IterArg>(argument->name_hint_, argument_type, initial, argument->span_);
+        var_substitution_[argument] = updated;
+        var_remap_[argument.get()] = updated;
+      } else {
+        // Cache unchanged bindings too: body uses must not recursively expand
+        // the initializer chain of every enclosing loop. The base loop visitor
+        // removes these entries when leaving the scope.
+        var_remap_[argument.get()] = argument;
+      }
+      if (i >= op->return_vars_.size()) continue;
+      const auto& result = op->return_vars_[i];
+      auto result_type = result->GetType();
+      if (auto found = rewrites_.find(result); found != rewrites_.end()) {
+        result_type = found->second;
+      }
+      auto result_tile = GetTileTypeWithMemRef(result_type);
+      if (initial_tile && result_tile &&
+          !SamePhysicalWindow(GetDefinedMemRef(initial_tile), GetDefinedMemRef(result_tile))) {
+        result_type =
+            CloneTypeWithMemRef(result_type, GetDefinedMemRef(initial_tile), initial_tile->GetMemorySpace());
+      }
+      if (result_type != result->GetType()) {
+        var_substitution_[result] = std::make_shared<Var>(result->name_hint_, result_type, result->span_);
       }
     }
-    for (const auto& rv : op->return_vars_) {
-      auto rit = rewrites_.find(rv);
-      if (rit != rewrites_.end()) {
-        var_substitution_[rv] = std::make_shared<Var>(rv->name_hint_, rit->second, rv->span_);
-      }
-    }
-    return IRMutator::VisitStmt_(op);
+    auto result = IRMutator::VisitStmt_(op);
+    if (prefix.empty()) return result;
+    prefix.push_back(result);
+    return std::make_shared<SeqStmts>(std::move(prefix), op->span_);
   }
 
  private:
   std::map<VarPtr, TypePtr> rewrites_;
   std::map<VarPtr, VarPtr> var_substitution_;
+  std::map<const IterArg*, VarPtr> initializers_;
+  std::map<const Stmt*, std::vector<StmtPtr>> entries_;
 };
 
 /**
@@ -2415,6 +2964,88 @@ class ForbidAliasCollector : public IRVisitor {
   std::map<const Var*, const Var*> member_to_rep_;  ///< sharing-group member -> representative
 };
 
+/// Collect every tile operand an operator declares as a WRITTEN WORKSPACE.
+///
+/// `set_workspace_arg(i)` means "compiler-supplied scratch: the hardware writes
+/// it, but it carries no result the caller reads", and `set_arg_effect(i, ...)`
+/// says whether that write happens. Such a buffer is written by the intrinsic
+/// itself, on whatever pipe its implementation chooses -- A2/A3's TSELS stages
+/// its scalar into `tmp` from the SCALAR pipe while every tile operand is read
+/// on the vector pipe. Program order does not order a write against a read
+/// still in flight on another pipe, and the write never reaches the generated
+/// `.pto` as a write (operands are emitted positionally), so no downstream sync
+/// insertion can see the WAR. The buffer therefore must not be inherited from a
+/// value that dies before the workspace is defined.
+///
+/// Keyed on the registry rather than on operator names or a backend flag: any
+/// operator declaring a written workspace is exposed to the same hazard, and
+/// PyPTO has no way to know which pipe a given intrinsic writes from.
+class WrittenWorkspaceCollector : public IRVisitor {
+ public:
+  void VisitExpr_(const CallPtr& op) override {
+    Record(op->op_, op->args_);
+    IRVisitor::VisitExpr_(op);
+  }
+
+  // The registry keys both call-like kinds the same way; classifying only Call
+  // would silently skip an operator launched through pl.submit.
+  void VisitExpr_(const SubmitPtr& op) override {
+    Record(op->op_, op->args_);
+    IRVisitor::VisitExpr_(op);
+  }
+
+  // Only these two repeat a body once MemoryReuse runs: `pl.pipeline` is
+  // lowered to a loop by LowerPipelineToSlots / LowerPipelineLoops (passes
+  // 30-31), well before this pass.
+  void VisitStmt_(const ForStmtPtr& op) override {
+    ++loop_depth_;
+    IRVisitor::VisitStmt_(op);
+    --loop_depth_;
+  }
+
+  void VisitStmt_(const WhileStmtPtr& op) override {
+    ++loop_depth_;
+    IRVisitor::VisitStmt_(op);
+    --loop_depth_;
+  }
+
+  std::unordered_set<const Var*> TakeVars() { return std::move(workspaces_); }
+  std::unordered_set<const Var*> TakeBases() { return std::move(bases_); }
+  std::unordered_set<const Var*> TakeLoopingVars() { return std::move(looping_workspaces_); }
+  std::unordered_set<const Var*> TakeLoopingBases() { return std::move(looping_bases_); }
+
+ private:
+  void Record(const OpPtr& op, const std::vector<ExprPtr>& args) {
+    // LookupOpEntry, not a name lookup: a Submit's callee is a GlobalVar naming
+    // a *function*, and resolving that against the operator registry would hand
+    // a user function whose name collides with an operator that operator's
+    // workspace contract.
+    const auto* entry = LookupOpEntry(op);
+    if (entry == nullptr) return;
+    for (const size_t index : entry->GetWorkspaceArgs()) {
+      if (index >= args.size() || !entry->MayWriteArg(index)) continue;
+      // AsVarLike, not As<Var>: a workspace can reach the op as a loop IterArg
+      // when the call sits inside a loop body.
+      auto workspace = AsVarLike(args[index]);
+      if (!workspace) continue;
+      workspaces_.insert(workspace.get());
+      // Record the allocation base as well -- see `written_workspace_bases`.
+      const Var* base = TileMemRefBase(workspace);
+      if (base != nullptr) bases_.insert(base);
+      if (loop_depth_ > 0) {
+        looping_workspaces_.insert(workspace.get());
+        if (base != nullptr) looping_bases_.insert(base);
+      }
+    }
+  }
+
+  int loop_depth_ = 0;
+  std::unordered_set<const Var*> workspaces_;
+  std::unordered_set<const Var*> bases_;
+  std::unordered_set<const Var*> looping_workspaces_;
+  std::unordered_set<const Var*> looping_bases_;
+};
+
 /// True only for Ascend910B AIV split-mode functions, which need the load +
 /// tpop_from_aic in-place hazard guard.  All other backends / function kinds
 /// reuse buffers freely.  Defensive against unit-test contexts that run
@@ -2775,6 +3406,38 @@ ReuseMap IdentifyReuseOpportunities(
            hazard.load_derived.count(input.variable.get()) != 0;
   };
 
+  // Written-workspace hazard (directional): the intrinsic writes this operand
+  // itself, on a pipe PyPTO cannot see, and nothing orders that write against a
+  // read of the same buffer still in flight.  Block only the direction that
+  // lets the workspace INHERIT storage from a value that dies before it is
+  // defined -- a later value joining the workspace's buffer is safe (it has
+  // long retired), which keeps the legal `dst` reuse that
+  // `test_sels_output_may_reuse_dead_tmp` pins.
+  auto in_workspace_set = [](const LifetimeInterval& interval, const std::unordered_set<const Var*>& vars,
+                             const std::unordered_set<const Var*>& bases) {
+    if (vars.count(interval.variable.get()) != 0) return true;
+    const Var* base = TileMemRefBase(interval.variable);
+    return base != nullptr && bases.count(base) != 0;
+  };
+  auto is_written_workspace = [&hazard, &in_workspace_set](const LifetimeInterval& interval) {
+    return in_workspace_set(interval, hazard.written_workspaces, hazard.written_workspace_bases);
+  };
+  auto is_looping_written_workspace = [&hazard, &in_workspace_set](const LifetimeInterval& interval) {
+    return in_workspace_set(interval, hazard.looping_written_workspaces,
+                            hazard.looping_written_workspace_bases);
+  };
+  auto workspace_blocks = [&is_written_workspace, &is_looping_written_workspace](
+                              const LifetimeInterval& workspace, const LifetimeInterval& other) {
+    // Inside a loop the directional argument collapses: the back edge re-writes
+    // the workspace from the scalar pipe on iteration i+1 while iteration i's
+    // vector reads of anything sharing that buffer -- the TSELS `dst`, say, and
+    // whatever consumes it -- can still be in flight. Lifetime order within one
+    // iteration proves nothing about the next, so a looping workspace takes an
+    // exclusive buffer.
+    if (is_looping_written_workspace(workspace)) return true;
+    return is_written_workspace(workspace) && other.last_use_point <= workspace.def_point;
+  };
+
   // No-alias guard (directional): `writer`'s defining op forbids its output from
   // sharing a buffer with one or more input operands — either because the op is
   // not_inplace_safe (forbids ALL inputs, e.g. tile.recip) or because it marks a
@@ -2940,6 +3603,7 @@ ReuseMap IdentifyReuseOpportunities(
     // branch-local alias of an outside-live buffer) is still caught.
     if (LifetimesOverlap(cand, member) && overlap_blocks_sharing(cand, member)) return false;
     if (hazard_blocks(cand, member) || hazard_blocks(member, cand)) return false;
+    if (workspace_blocks(cand, member) || workspace_blocks(member, cand)) return false;
     if (forbid_blocks(cand, member) || forbid_blocks(member, cand)) return false;
     if (pipeline_blocks(cand, member)) return false;  // symmetric — one call suffices
     return true;
@@ -3555,9 +4219,14 @@ class AlignLoopCarriesToInitMutator : public IRMutator {
  * - IfStmt: MemoryReuse may change MemRefs of variables inside branches.
  *   Patch return_vars to match the yield value's MemRef, using the same Acc guard.
  */
-class YieldFixupMutator : public IRMutator {
+class YieldFixupMutator : public StorageBoundaryMutator {
  public:
   YieldFixupMutator() = default;
+
+  StmtPtr Run(const StmtPtr& body, const std::vector<VarPtr>& parameters) {
+    if (canonical_branch_storage_) names_.Collect(body, parameters);
+    return VisitStmt(body);
+  }
 
   /// `fixup_if_stmts=false` reconciles only ForStmt carries. Used under
   /// memory_planner=PtoAS, where PTO codegen already re-points a branch-local
@@ -3565,13 +4234,15 @@ class YieldFixupMutator : public IRMutator {
   /// to re-point — a copy-free path that an IR-level `tile.move` would displace
   /// with an extra buffer plus a `pto.tmov`. Loop carries have no such codegen
   /// path, so they still need the move.
-  explicit YieldFixupMutator(bool fixup_if_stmts) : fixup_if_stmts_(fixup_if_stmts) {}
+  explicit YieldFixupMutator(bool fixup_if_stmts, bool canonical_branch_storage = false)
+      : fixup_if_stmts_(fixup_if_stmts), canonical_branch_storage_(canonical_branch_storage) {}
 
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
     // First recurse into nested control flow
     auto result = IRMutator::VisitStmt_(op);
     auto for_stmt = As<ForStmt>(result);
     if (!for_stmt || for_stmt->iter_args_.empty()) return result;
+    if (canonical_branch_storage_) return FixupCanonicalLoop(for_stmt);
 
     auto yield_stmt = FindYieldStmt(for_stmt->body_);
     if (!yield_stmt) return result;
@@ -3670,12 +4341,19 @@ class YieldFixupMutator : public IRMutator {
     return PatchIterArgsAndReturnVars(intermediate_for, new_yield);
   }
 
+  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
+    auto result = IRMutator::VisitStmt_(op);
+    if (!canonical_branch_storage_) return result;
+    return FixupCanonicalLoop(As<WhileStmt>(result));
+  }
+
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     // First recurse into nested control flow
     auto result = IRMutator::VisitStmt_(op);
     if (!fixup_if_stmts_) return result;
     auto if_stmt = As<IfStmt>(result);
     if (!if_stmt || if_stmt->return_vars_.empty()) return result;
+    if (canonical_branch_storage_) return FixupCanonicalIf(if_stmt);
 
     // Find yield statements in each branch
     auto then_yield = FindYieldStmt(if_stmt->then_body_);
@@ -3775,6 +4453,81 @@ class YieldFixupMutator : public IRMutator {
 
  private:
   bool fixup_if_stmts_ = true;
+  bool canonical_branch_storage_ = false;
+  StorageNameSupply names_;
+
+  // The enabled pipeline establishes each phi's target before planning. Never
+  // choose a branch input as a new target here: it may remain independently live
+  // after the IfStmt. Both arms must explicitly write the declared destination.
+  StmtPtr FixupCanonicalIf(const IfStmtPtr& branch) {
+    auto then_body = FixupCanonicalBoundary(branch->then_body_, branch->return_vars_, branch->span_);
+    auto else_body = branch->else_body_;
+    if (else_body) else_body = FixupCanonicalBoundary(*else_body, branch->return_vars_, branch->span_);
+    if (then_body == branch->then_body_ && else_body == branch->else_body_) return branch;
+    auto result = MutableCopy(branch);
+    result->then_body_ = std::move(then_body);
+    result->else_body_ = std::move(else_body);
+    return result;
+  }
+
+  template <typename LoopPtr>
+  StmtPtr FixupCanonicalLoop(const LoopPtr& loop) {
+    std::vector<VarPtr> targets(loop->iter_args_.begin(), loop->iter_args_.end());
+    auto body = FixupCanonicalBoundary(loop->body_, targets, loop->span_);
+    if (body == loop->body_) return loop;
+    auto result = MutableCopy(loop);
+    result->body_ = std::move(body);
+    return result;
+  }
+
+  StmtPtr FixupCanonicalBoundary(const StmtPtr& body, const std::vector<VarPtr>& targets, const Span& span) {
+    auto yield = transform_utils::GetLastYieldStmt(body);
+    std::vector<ExprPtr> values = yield ? yield->value_ : std::vector<ExprPtr>{};
+    std::vector<MemRefPtr> destinations(targets.size());
+    std::vector<CarryCopy> copies;
+    for (size_t i = 0; i < targets.size(); ++i) {
+      auto target_tile = GetTileTypeWithMemRef(targets[i]->GetType());
+      if (!target_tile) continue;
+      CHECK_SPAN(yield && i < values.size(), span)
+          << "Buffer IR storage legalization requires every region to yield every tile result";
+      auto source = AsVarLike(values[i]);
+      auto source_tile = source ? GetTileTypeWithMemRef(source->GetType()) : nullptr;
+      CHECK_SPAN(source_tile, span)
+          << "Buffer IR storage legalization requires tile yields to be storage variables";
+      auto target = GetDefinedMemRef(target_tile);
+      destinations[i] = target;
+      auto source_memref = GetDefinedMemRef(source_tile);
+      if (SamePhysicalWindow(source_memref, target)) continue;
+      CHECK_SPAN(CompareBaseAddress(source_memref, target) == AddressRelation::kDifferent, span)
+          << "Buffer IR storage legalization cannot reconcile ambiguous views of one destination";
+      const auto source_memory = source_tile->GetMemorySpace();
+      const auto target_memory = target_tile->GetMemorySpace();
+      CHECK_SPAN(source_memory && target_memory && IsTileMoveEverSupported(*source_memory, *target_memory),
+                 span)
+          << "Buffer IR cannot reconcile region storage with an unsupported tile.move memory-space pair";
+      auto [moved, move] = CreateTileMove(source, target, target_tile->GetMemorySpace());
+      copies.push_back({i, source, moved, move, source_memref, target, target_tile->GetMemorySpace()});
+    }
+    if (copies.empty()) return body;
+    const CarryRangeIndex index(destinations);
+    CHECK_SPAN(index.OverlappingPairs().empty(), span)
+        << "Buffer IR region transfers require independent destination windows";
+    // Snapshot each source that another transfer may overwrite. This deliberately
+    // uses overlap existence queries, not an O(k^2) graph for broad/fanout views.
+    // Every snapshot precedes every destination write: swaps, cycles, partial
+    // overlap and fanout therefore share one O(k log k) algorithm.
+    std::vector<StmtPtr> moves;
+    for (auto& copy : copies) {
+      if (index.AnyOverlap(copy.src_memref)) SpillCarrySource(&copy, &moves);
+    }
+    for (const auto& copy : copies) {
+      moves.push_back(copy.move_stmt);
+      values[copy.index] = copy.moved_var;
+    }
+    auto new_yield = MutableCopy(yield);
+    new_yield->value_ = std::move(values);
+    return InsertMovesAndReplaceYield(body, new_yield, moves);
+  }
 
   /// One reconciling copy for one loop carry: `dst_memref <- source`.
   struct CarryCopy {
@@ -3820,7 +4573,27 @@ class YieldFixupMutator : public IRMutator {
         static_cast<void>(base);
         std::sort(entries.begin(), entries.end(),
                   [](const Entry& a, const Entry& b) { return a.begin < b.begin; });
+        auto& maxima = prefix_end_[base];
+        for (const auto& entry : entries) {
+          maxima.push_back(maxima.empty() ? entry.end : std::max(maxima.back(), entry.end));
+        }
       }
+    }
+
+    /// Bounded existence query for general overlapping source windows.
+    [[nodiscard]] bool AnyOverlap(const MemRefPtr& query) const {
+      const auto* base = query->base_.get();
+      if (unpositioned_.count(base) != 0) return true;
+      auto found = positioned_.find(base);
+      if (found == positioned_.end() || found->second.empty()) return false;
+      auto offset = As<ConstInt>(query->byte_offset_);
+      if (!offset) return true;
+      const auto& entries = found->second;
+      const auto end = RangeEnd(offset->value_, query->size_, query->span_);
+      auto limit = std::lower_bound(entries.begin(), entries.end(), end,
+                                    [](const Entry& entry, int64_t value) { return entry.begin < value; });
+      if (limit == entries.begin()) return false;
+      return prefix_end_.at(base)[static_cast<size_t>(limit - entries.begin() - 1)] > offset->value_;
     }
 
     /// Call `fn(i)` for every indexed range that may overlap `query`.
@@ -3899,6 +4672,7 @@ class YieldFixupMutator : public IRMutator {
       return begin + signed_size;
     }
     std::map<const Var*, std::vector<Entry>> positioned_;
+    std::map<const Var*, std::vector<int64_t>> prefix_end_;
     std::map<const Var*, std::vector<size_t>> unpositioned_;
   };
 
@@ -4169,6 +4943,10 @@ class YieldFixupMutator : public IRMutator {
         << "Internal error: a loop-carry copy source must be a TileType with a MemRef";
     auto src_memref = GetDefinedMemRef(src_tile);
     auto src_memory = src_tile->GetMemorySpace();
+    if (canonical_branch_storage_) {
+      CHECK_SPAN(src_memory && IsTileMoveEverSupported(*src_memory, *src_memory), copy->source->span_)
+          << "Buffer IR cannot snapshot a transfer source without a supported same-space tile.move";
+    }
     INTERNAL_CHECK_SPAN(src_memory.has_value(), copy->source->span_)
         << "Internal error: a loop-carry copy source must carry a memory space to spill";
 
@@ -4180,7 +4958,9 @@ class YieldFixupMutator : public IRMutator {
     std::string space_str = MemorySpaceToString(*src_memory);
     std::transform(space_str.begin(), space_str.end(), space_str.begin(),
                    [](unsigned char c) { return std::tolower(c); });
-    const std::string base_name = "mem_" + space_str + "_carry_spill_" + std::to_string(spill_counter_++);
+    const std::string base_name =
+        canonical_branch_storage_ ? names_.Fresh("mem_" + space_str + "_carry_spill_")
+                                  : "mem_" + space_str + "_carry_spill_" + std::to_string(spill_counter_++);
     auto scratch_base = std::make_shared<Var>(base_name, GetPtrType(), copy->source->span_);
     auto scratch_memref = std::make_shared<MemRef>(scratch_base, static_cast<int64_t>(0), src_memref->size_,
                                                    copy->source->span_);
@@ -4200,26 +4980,9 @@ class YieldFixupMutator : public IRMutator {
   // Returns (moved_var, move_assign_stmt).
   std::pair<VarPtr, StmtPtr> CreateTileMove(const VarPtr& source, const MemRefPtr& target_memref,
                                             std::optional<MemorySpace> target_memory) {
-    INTERNAL_CHECK_SPAN(target_memory.has_value(), source->span_)
-        << "Internal error: target TileType must have memory_space for tile.move";
-    auto source_tile = GetTileTypeWithMemRef(source->GetType());
-    INTERNAL_CHECK_SPAN(source_tile, source->span_)
-        << "Internal error: YieldFixup tile.move source must be a TileType with MemRef";
-    INTERNAL_CHECK_SPAN(
-        !(source_tile->GetMemorySpace() == MemorySpace::Acc && target_memory.value() == MemorySpace::Acc),
-        source->span_)
-        << "Internal error: MemoryReuse cannot reconcile divergent L0C accumulator buffers with "
-           "tile.move; accumulator control-flow values must be coalesced before YieldFixup.";
-    auto& op_reg = OpRegistry::GetInstance();
-    std::vector<std::pair<std::string, std::any>> kwargs = {
-        {"target_memory", std::any(target_memory.value())}};
-    auto move_call = op_reg.Create("tile.move", {source}, kwargs, source->span_);
-    auto moved_type = CloneTypeWithMemRefAndRemapExprs(
-        source->GetType(), target_memref, [this](const ExprPtr& expr) { return VisitExpr(expr); },
-        target_memory);
-    auto moved_var = std::make_shared<Var>(source->name_hint_ + "_mv", moved_type, source->span_);
-    auto move_stmt = std::make_shared<AssignStmt>(moved_var, move_call, source->span_);
-    return {moved_var, move_stmt};
+    return CreateStorageMove(
+        source, target_memref, target_memory, [this](const ExprPtr& expr) { return VisitExpr(expr); },
+        canonical_branch_storage_ ? names_.Fresh("storage_transfer_") : source->name_hint_ + "_mv");
   }
 
   // Patch iter_args and return_vars to share initValue's MemRef.
@@ -4294,9 +5057,8 @@ class YieldFixupMutator : public IRMutator {
     return new_for;
   }
 
-  // Replace YieldStmt in body and insert move AssignStmts before it.
-  // Body structure is typically SeqStmts([...assigns..., YieldStmt]).
-  // Move stmts go directly into the SeqStmts before the yield.
+  // Follow the same trailing path as GetLastYieldStmt. Keep transfers inside
+  // transparent scopes and leave yields of nested control-flow regions alone.
   static StmtPtr InsertMovesAndReplaceYield(const StmtPtr& body, const YieldStmtPtr& new_yield,
                                             const std::vector<StmtPtr>& move_stmts) {
     if (As<YieldStmt>(body)) {
@@ -4307,17 +5069,20 @@ class YieldFixupMutator : public IRMutator {
       return SeqStmts::Flatten(std::move(stmts), body->span_);
     }
     if (auto seq = As<SeqStmts>(body)) {
-      std::vector<StmtPtr> new_children;
-      for (const auto& child : seq->stmts_) {
-        if (As<YieldStmt>(child)) {
-          // Insert move stmts directly before the new yield
-          new_children.insert(new_children.end(), move_stmts.begin(), move_stmts.end());
-          new_children.push_back(new_yield);
-        } else {
-          new_children.push_back(child);
-        }
-      }
+      if (seq->stmts_.empty()) return body;
+      std::vector<StmtPtr> new_children = seq->stmts_;
+      new_children.back() = InsertMovesAndReplaceYield(new_children.back(), new_yield, move_stmts);
       return SeqStmts::Flatten(std::move(new_children), body->span_);
+    }
+    if (auto scope = As<SplitAivScopeStmt>(body)) {
+      auto result = MutableCopy(scope);
+      result->body_ = InsertMovesAndReplaceYield(scope->body_, new_yield, move_stmts);
+      return result;
+    }
+    if (auto scope = As<RuntimeScopeStmt>(body)) {
+      auto result = MutableCopy(scope);
+      result->body_ = InsertMovesAndReplaceYield(scope->body_, new_yield, move_stmts);
+      return result;
     }
     return body;
   }
@@ -4382,8 +5147,16 @@ class StripPipelineMembershipMutator : public IRMutator {
 /// retypes every such copy's LHS to its RHS's MemRef and substitutes the LHS's
 /// downstream uses, so the whole rename chain follows.  A no-op when no identity
 /// copy has a buffer mismatch (the common case).
-class NormalizeIdentityCopyBuffersMutator : public IRMutator {
+class NormalizeIdentityCopyBuffersMutator : public StorageBoundaryMutator {
  public:
+  NormalizeIdentityCopyBuffersMutator() = default;
+
+  /// `unsettled` seeds the IfStmt return_vars whose buffer YieldFixup has not
+  /// chosen yet; the traversal grows it with their bare-Var renames.  See
+  /// `ReanchorInplaceOutput` for why anchoring onto one is wrong.
+  explicit NormalizeIdentityCopyBuffersMutator(std::set<const Var*> unsettled)
+      : unsettled_(std::move(unsettled)) {}
+
   ExprPtr VisitExpr_(const VarPtr& op) override {
     auto it = subst_.find(op);
     return it != subst_.end() ? it->second : op;
@@ -4394,11 +5167,19 @@ class NormalizeIdentityCopyBuffersMutator : public IRMutator {
     auto src_var = AsVarLike(op->value_);
     if (src_var) {
       auto new_src = AsVarLike(VisitExpr(op->value_));  // follow prior substitutions
+      // A rename of an unsettled value denotes that same storage, so it is just as
+      // unsettled: `tmp = phi` then `t = <in-place>(tmp, ...)` would otherwise walk
+      // straight past the guard in ReanchorInplaceOutput and anchor onto the phi's
+      // stale buffer through the alias.
+      if (IsUnsettled(src_var) || IsUnsettled(new_src)) {
+        unsettled_.insert(op->var_.get());
+      }
       auto lhs_tile = new_src ? GetTileTypeWithMemRef(op->var_->GetType()) : nullptr;
       auto rhs_tile = new_src ? GetTileTypeWithMemRef(new_src->GetType()) : nullptr;
       if (lhs_tile && rhs_tile &&
           !SamePhysicalWindow(GetDefinedMemRef(lhs_tile), GetDefinedMemRef(rhs_tile))) {
         auto new_lhs = std::make_shared<Var>(op->var_->name_hint_, new_src->GetType(), op->var_->span_);
+        if (IsUnsettled(op->var_)) unsettled_.insert(new_lhs.get());
         subst_[op->var_] = new_lhs;
         return std::make_shared<AssignStmt>(new_lhs, new_src, op->span_);
       }
@@ -4418,6 +5199,24 @@ class NormalizeIdentityCopyBuffersMutator : public IRMutator {
   /// This also repairs a producer/output mismatch introduced by control-flow or
   /// pipeline lowering even when the input itself was not substituted in this
   /// traversal. Returns nullptr when the allocation already agrees.
+  ///
+  /// True when `var` denotes storage whose buffer YieldFixup has not chosen yet —
+  /// an IfStmt return_var seeded into `unsettled_`, or a bare-Var rename of one.
+  [[nodiscard]] bool IsUnsettled(const VarPtr& var) const {
+    return var != nullptr && unsettled_.count(var.get()) != 0;
+  }
+
+  /// Skips a reused input listed in `unsettled_` — an IfStmt return_var, or a
+  /// rename of one, on the pre-YieldFixup run.  A phi is not a tracked def in the
+  /// reuse analysis (see
+  /// LifetimeAnalyzer's IfStmt handler), so it still carries its pre-reuse buffer
+  /// here and YieldFixup chooses the real one in Step 4.  Anchoring onto the
+  /// stale buffer pins this producer to storage that is about to be abandoned:
+  /// YieldFixup then reads it as the canonical target for the *next* phi in the
+  /// chain and reconciles the other arm with a same-space `tile.move` no target
+  /// can lower, while the post-fixup run silently re-anchors the producer back —
+  /// leaving the phi buffer unwritten on the taken arm.  Two conditionals over
+  /// one in-place tile (what `pl.unroll(2)` around an `if` produces) are enough.
   StmtPtr ReanchorInplaceOutput(const AssignStmtPtr& op) {
     auto call = As<Call>(op->value_);
     if (!call || !call->op_) return nullptr;
@@ -4427,6 +5226,7 @@ class NormalizeIdentityCopyBuffersMutator : public IRMutator {
     if (!in_var) return nullptr;
     auto new_in = AsVarLike(VisitExpr(in_var));  // follow prior subst_ renames
     if (!new_in) return nullptr;
+    if (IsUnsettled(in_var) || IsUnsettled(new_in)) return nullptr;
     auto lhs_tile = GetTileTypeWithMemRef(op->var_->GetType());
     auto in_new_tile = GetTileTypeWithMemRef(new_in->GetType());
     if (!lhs_tile || !in_new_tile ||
@@ -4443,7 +5243,29 @@ class NormalizeIdentityCopyBuffersMutator : public IRMutator {
   }
 
   std::map<VarPtr, ExprPtr> subst_;
+  std::set<const Var*> unsettled_;
 };
+
+/// Every IfStmt return_var (phi) reachable in a body.  These are the vars whose
+/// buffer YieldFixup, not the reuse analysis, decides.
+class IfPhiReturnVarCollector : public IRVisitor {
+ public:
+  std::set<const Var*> phis;
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    for (const auto& rv : op->return_vars_) phis.insert(rv.get());
+    IRVisitor::VisitStmt_(op);
+  }
+};
+
+/// The pre-YieldFixup half of the identity-copy normalization bracket: identical
+/// to the plain run except that an in-place producer is never anchored onto a phi
+/// whose buffer YieldFixup has yet to choose (`ReanchorInplaceOutput`).
+StmtPtr NormalizeIdentityCopyBuffersBeforeYieldFixup(const StmtPtr& body) {
+  IfPhiReturnVarCollector collector;
+  collector.VisitStmt(body);
+  return NormalizeIdentityCopyBuffersMutator(std::move(collector.phis)).VisitStmt(body);
+}
 
 /**
  * @brief Transform a function by identifying and applying memory reuse
@@ -4472,6 +5294,22 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
   if (IsOrchestrationLike(func->func_type_)) return func;
 
   StmtPtr new_body = func->body_;
+  const auto* ctx = PassContext::Current();
+  if (ctx != nullptr && ctx->GetEnableBufferIR()) {
+    // Resolve identity/view lineage before indexing old-value observations.
+    new_body = NormalizeIdentityCopyBuffersMutator().VisitStmt(new_body);
+    new_body = RetypeApplier({}).VisitStmt(new_body);
+    LoopInputIsolation isolation;
+    isolation.Plan(new_body, func->params_);
+    if (!isolation.initializers.empty()) {
+      RetypeApplier applier(std::move(isolation.rewrites), std::move(isolation.initializers),
+                            std::move(isolation.entries));
+      new_body = applier.VisitStmt(new_body);
+      new_body = InsertAllocsIntoBody(new_body, isolation.allocations);
+      new_body = NormalizeIdentityCopyBuffersMutator().VisitStmt(new_body);
+    }
+    new_body = RetypeApplier({}).VisitStmt(new_body);
+  }
   TopDownRetargeter retargeter;
   auto rewrites = retargeter.Compute(new_body);
   if (!rewrites.empty()) {
@@ -4496,7 +5334,13 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
   // aliases too, so normalize them before any planner observes lifetimes or
   // emits handles. Planner-specific repetitions remain below because later
   // YieldFixup/reuse steps can create fresh mismatches.
-  new_body = NormalizeIdentityCopyBuffersMutator().VisitStmt(new_body);
+  //
+  // This is the earliest normalization on every path, so no IfStmt YieldFixup has
+  // run yet under any planner: use the pre-fixup form, or an in-place producer
+  // re-anchored onto a phi's not-yet-chosen buffer here survives into the planner
+  // (the guarded runs below only decline to *add* such an anchor, they do not undo
+  // one) and is read as the canonical branch target when the fixup finally runs.
+  new_body = NormalizeIdentityCopyBuffersBeforeYieldFixup(new_body);
 
   // Under memory_planner=PtoAS or DsaRP the whole MemoryReuse pass is skipped.
   // DsaRP must therefore run the remaining correctness normalizations from
@@ -4516,19 +5360,38 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
   // re-points a branch-local producer at the if-phi handle. DSA-RP instead
   // materializes both IfStmt and ForStmt fixups and repairs bare-Var identity
   // copies before lifetime analysis and placement.
-  const auto* ctx = PassContext::Current();
-  if (ctx != nullptr && ctx->GetMemoryPlanner() == MemoryPlanner::DsaRP) {
+  if (ctx != nullptr && ctx->GetEnableBufferIR()) {
+    // The Buffer path cannot rely on codegen to repair branch producers or
+    // invent copies. Establish independent phi destinations while storage can
+    // still be allocated, before any of the three planners sees the program.
+    std::vector<StmtPtr> allocations;
+    TopDownRetargeter branch_storage;
+    auto branch_rewrites = branch_storage.CanonicalizeBranchStorage(new_body, &allocations);
+    if (!branch_rewrites.empty()) {
+      RetypeApplier applier(std::move(branch_rewrites));
+      new_body = applier.VisitStmt(new_body);
+    }
+    new_body = InsertAllocsIntoBody(new_body, allocations);
+    new_body = RetypeApplier({}).VisitStmt(new_body);
+    YieldFixupMutator yield_fixup(/*fixup_if_stmts=*/true, /*canonical_branch_storage=*/true);
+    new_body = yield_fixup.Run(new_body, func->params_);
+    new_body = InsertAllocsIntoBody(new_body, yield_fixup.TakePendingAllocs());
+    new_body = NormalizeIdentityCopyBuffersMutator().VisitStmt(new_body);
+    // Retargeted producers no longer use their original allocations. Removing
+    // those now is also necessary for PTOAS, which skips MemoryReuse entirely.
+    new_body = RemoveUnusedAllocStatements(new_body, memref_collectors::CollectUsedBasePtrs(new_body));
+  } else if (ctx != nullptr && ctx->GetMemoryPlanner() == MemoryPlanner::DsaRP) {
     // Identity-copy normalization brackets YieldFixup on both sides; see the
     // matching step in TransformMemoryReuse for why each side is needed.
-    new_body = NormalizeIdentityCopyBuffersMutator().VisitStmt(new_body);
+    new_body = NormalizeIdentityCopyBuffersBeforeYieldFixup(new_body);
 
     YieldFixupMutator yield_fixup(/*fixup_if_stmts=*/true);
-    new_body = yield_fixup.VisitStmt(new_body);
+    new_body = yield_fixup.Run(new_body, func->params_);
     new_body = InsertAllocsIntoBody(new_body, yield_fixup.TakePendingAllocs());
     new_body = NormalizeIdentityCopyBuffersMutator().VisitStmt(new_body);
   } else if (ctx != nullptr && ctx->GetMemoryPlanner() == MemoryPlanner::PtoAS) {
     YieldFixupMutator yield_fixup(/*fixup_if_stmts=*/false);
-    new_body = yield_fixup.VisitStmt(new_body);
+    new_body = yield_fixup.Run(new_body, func->params_);
     new_body = InsertAllocsIntoBody(new_body, yield_fixup.TakePendingAllocs());
   }
 
@@ -4536,7 +5399,8 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
 
   return std::make_shared<const Function>(func->name_, func->params_, func->param_directions_,
                                           func->return_types_, new_body, func->span_, func->func_type_,
-                                          func->level_, func->role_, func->attrs_);
+                                          func->level_, func->role_, func->attrs_,
+                                          func->requires_runtime_binding_, func->ir_stage_);
 }
 
 FunctionPtr TransformMemoryReuse(const FunctionPtr& func) {
@@ -4608,8 +5472,13 @@ FunctionPtr TransformMemoryReuse(const FunctionPtr& func) {
     // vars but leaves loop-carry nodes stale; for nested pipelined accumulators
     // that split chain would otherwise force YieldFixupMutator to emit invalid
     // acc->acc tile.move ops (#1352).
-    AlignLoopCarriesToInitMutator align;
-    new_body = align.VisitStmt(new_body);
+    const auto* context = PassContext::Current();
+    if (context != nullptr && context->GetEnableBufferIR()) {
+      new_body = RetypeApplier({}).VisitStmt(new_body);
+    } else {
+      AlignLoopCarriesToInitMutator align;
+      new_body = align.VisitStmt(new_body);
+    }
   }
 
   // Step 3.75: Coalesce peeled loop-carried accumulator if-phis so YieldFixupMutator
@@ -4646,11 +5515,13 @@ FunctionPtr TransformMemoryReuse(const FunctionPtr& func) {
   //
   // The mutator is idempotent, so the second run is a no-op whenever the first
   // already settled everything.
-  new_body = NormalizeIdentityCopyBuffersMutator().VisitStmt(new_body);
+  new_body = NormalizeIdentityCopyBuffersBeforeYieldFixup(new_body);
 
   // Step 4: Fix ForStmt/IfStmt yield/return_var MemRef mismatches
-  YieldFixupMutator yield_fixup;
-  new_body = yield_fixup.VisitStmt(new_body);
+  const auto* ctx = PassContext::Current();
+  YieldFixupMutator yield_fixup(/*fixup_if_stmts=*/true,
+                                /*canonical_branch_storage=*/ctx != nullptr && ctx->GetEnableBufferIR());
+  new_body = yield_fixup.Run(new_body, func->params_);
   // A carry-copy cycle needs a scratch buffer; its alloc belongs on the body head
   // like every other allocation, and Step 5 below keeps it because it is in use.
   new_body = InsertAllocsIntoBody(new_body, yield_fixup.TakePendingAllocs());
@@ -4669,7 +5540,8 @@ FunctionPtr TransformMemoryReuse(const FunctionPtr& func) {
 
   auto result = std::make_shared<const Function>(func->name_, func->params_, func->param_directions_,
                                                  func->return_types_, new_body, func->span_, func->func_type_,
-                                                 func->level_, func->role_, func->attrs_);
+                                                 func->level_, func->role_, func->attrs_,
+                                                 func->requires_runtime_binding_, func->ir_stage_);
   return result;
 }
 
@@ -4692,6 +5564,13 @@ AllocationConstraintAnalysis AnalyzeAllocationConstraints(const FunctionPtr& fun
     collector.Run(func->body_);
     result.target_hazard_inputs = collector.Take();
   }
+
+  WrittenWorkspaceCollector workspace_collector;
+  workspace_collector.VisitStmt(func->body_);
+  result.target_hazard_inputs.written_workspaces = workspace_collector.TakeVars();
+  result.target_hazard_inputs.written_workspace_bases = workspace_collector.TakeBases();
+  result.target_hazard_inputs.looping_written_workspaces = workspace_collector.TakeLoopingVars();
+  result.target_hazard_inputs.looping_written_workspace_bases = workspace_collector.TakeLoopingBases();
 
   ForbidAliasCollector forbid_collector(lifetimes.var_sharing_groups);
   forbid_collector.VisitStmt(func->body_);

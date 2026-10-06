@@ -22,6 +22,7 @@ from pypto._function_attrs import AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR
 from pypto.ir import IRBuilder
 from pypto.ir import op as ir_op
 from pypto.ir.printer import python_print
+from pypto.language import _dump
 from pypto.language.distributed import op as _dsl_pld
 from pypto.language.dsl_api import RangeIterator as _DslRangeIterator
 from pypto.language.op import array_ops as _dsl_array
@@ -194,6 +195,18 @@ def _is_pl_call(node: object, attr_name: str) -> TypeGuard[ast.Call]:
         and func.attr == attr_name
         and isinstance(func.value, ast.Name)
         and func.value.id == "pl"
+    )
+
+
+def _is_dump_call(node: object, name: str | None = None) -> TypeGuard[ast.Call]:
+    """Match private dump calls under the printer's configurable module prefix."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and (name is None or node.func.attr == name)
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "_dump"
+        and isinstance(node.func.value.value, ast.Name)
     )
 
 
@@ -443,6 +456,10 @@ def _simplify_shape_dims(type_: ir.Type, analyzer: "_arith.Analyzer") -> ir.Type
         return type_
     assert isinstance(type_, (ir.TensorType, ir.TileType))
     simplified_shape = [analyzer.simplify(d) if isinstance(d, ir.Expr) else d for d in type_.shape]
+    if isinstance(type_, ir.DistributedTensorType):
+        return ir.DistributedTensorType(
+            simplified_shape, type_.dtype, type_.memref, type_.tensor_view, type_.window_buffer
+        )
     if isinstance(type_, ir.TensorType):
         return ir.TensorType(simplified_shape, type_.dtype, type_.memref, type_.tensor_view)
     return ir.TileType(simplified_shape, type_.dtype, type_.memref, type_.tile_view, type_.memory_space)
@@ -477,6 +494,26 @@ def _types_match(lhs: ir.Type | None, rhs: ir.Type | None) -> bool:
         lhs = _simplify_shape_dims(lhs, analyzer)
         rhs = _simplify_shape_dims(rhs, analyzer)
     return lhs == rhs
+
+
+def _tensor_types_differ_only_by_valid_shape(lhs: ir.Type | None, rhs: ir.Type | None) -> bool:
+    """Allow pre-SSA rebinding to refine only an ordinary tensor's valid region.
+
+    A fresh matmul product can narrow a full-box accumulator seed. Preserve the
+    RHS type for ConvertToSSA to version, while keeping shape, dtype and storage
+    layout checks strict. This is not annotation compatibility or a rule for
+    distributed windows.
+    """
+    if type(lhs) is not ir.TensorType or type(rhs) is not ir.TensorType:
+        return False
+
+    def without_valid_shape(tensor_type: ir.TensorType) -> ir.TensorType:
+        view = tensor_type.tensor_view
+        if view is not None:
+            view = ir.TensorView(view.stride, view.layout, [], view.pad)
+        return ir.TensorType(tensor_type.shape, tensor_type.dtype, tensor_type.memref, view)
+
+    return _types_match(without_valid_shape(lhs), without_valid_shape(rhs))
 
 
 def _tile_types_differ_only_by_unset_memory_space(lhs: ir.Type | None, rhs: ir.Type | None) -> bool:
@@ -1063,6 +1100,9 @@ class ASTParser:
             IR Function object
         """
         func_name = func_def.name
+        # Window definitions may follow a signature that references them. Their
+        # allocation Vars are interned and adopted at the actual definition site.
+        self.type_resolver.register_window_definitions(func_def)
         self._func_name = func_name
         self._func_level = func_level
         # auto_scope rides in func_attrs; absent ⇒ default True.
@@ -1729,7 +1769,10 @@ class ASTParser:
         # The printer adds a ``pl.Ptr`` annotation for clarity; route the
         # annotated form through the same dedicated alloc parser as the
         # unannotated form.
-        if is_ptr_type_annotation and _is_pld_call(stmt.value, "alloc_window_buffer"):
+        if is_ptr_type_annotation and (
+            _is_pld_call(stmt.value, "alloc_window_buffer")
+            or _is_dump_call(stmt.value, "alloc_window_buffer")
+        ):
             self._parse_alloc_window_buffer_assignment(stmt.target, stmt.value)
             return
 
@@ -1837,6 +1880,8 @@ class ASTParser:
                         override_type = ir.TileType(
                             resolved.shape, resolved.dtype, resolved.memref, merged_tv, merged_ms
                         )
+                elif isinstance(resolved, ir.DistributedTensorType) and resolved.window_buffer is not None:
+                    override_type = resolved
                 elif isinstance(resolved, ir.ShapedType) and resolved.memref is not None:
                     override_type = resolved
                 elif isinstance(resolved, ir.TensorType) and resolved.tensor_view is not None:
@@ -1861,6 +1906,31 @@ class ASTParser:
         # under a float annotation (float literals never carry INDEX).
         if isinstance(override_type, ir.ScalarType) and isinstance(value_expr, ir.ConstInt):
             value_expr = ir.ConstInt(value_expr.value, override_type.dtype, value_expr.span)
+        elif (
+            isinstance(override_type, ir.ScalarType)
+            and isinstance(value_expr.type, ir.ScalarType)
+            and value_expr.type.dtype == DataType.INDEX
+            and override_type.dtype != DataType.INDEX
+        ):
+            # Same asymmetry, one step harder: a *non-constant* INDEX RHS cannot
+            # be re-stamped, because its dtype is a result of its operands
+            # (``pl.cast(i, pl.INT32) + 1`` re-normalizes back to INDEX through
+            # ``_normalize_scalar_operand``). Wrap it in the cast the annotation
+            # is asking for, so ``v: pl.Scalar[pl.INT32] = <INDEX expr>`` binds an
+            # INT32 Var to an INT32 value.
+            #
+            # Left asymmetric, this survives every pass and dies inside PTOAS:
+            # the scalar emitter dispatches on the Var's IR dtype, decides no
+            # cast is needed, and emits the ``index`` SSA value into an ``i32``
+            # operand -- MLIR that names neither the variable nor the user's
+            # line (``use of value '%2' expects different type than prior uses:
+            # 'i32' vs 'index'``). See #2779.
+            if isinstance(value_expr, ir.Call):
+                # Keep the call's inferred dtype: re-stamping it does not change
+                # the type its emitter produces. Materialize it before casting
+                # so orchestration codegen still sees a statement-level call.
+                value_expr = self.builder.let(f"{var_name}_index", value_expr, span=value_expr.span)
+            value_expr = ir.cast(value_expr, override_type.dtype, value_expr.span)
         # If annotation syntax determines the result type more precisely than the
         # raw call inference, rebuild the Call with that type so structural
         # equality sees the same IR after print→parse.
@@ -1941,13 +2011,14 @@ class ASTParser:
             return self.builder.let(var_name, value_expr, type=override_type, span=span)
 
         if existing_var is not None and type(existing_var) is ir.Var and not self.scope_manager.strict_ssa:
-            # Reject reassignment with a different type (#642).  Same Python
-            # variable maps to the same Var node, so the type must match.
+            # Reject changes to the storage contract (#642). Pre-SSA tensor
+            # validity may refine per definition; SSA keeps each RHS's view.
             value_type = override_type or value_expr.type
             if (
                 not isinstance(value_type, ir.UnknownType)
                 and not isinstance(existing_var.type, ir.UnknownType)
                 and not _types_match(existing_var.type, value_type)
+                and not _tensor_types_differ_only_by_valid_shape(existing_var.type, value_type)
             ):
                 if not _tile_types_differ_only_by_unset_memory_space(existing_var.type, value_type):
                     raise ParserTypeError(
@@ -1986,7 +2057,10 @@ class ASTParser:
         # Intercept ``buf = pld.[tensor.]alloc_window_buffer(...)``: the alloc
         # op derives its ``name`` kwarg from the LHS, and the LHS name must be
         # globally unique within the @pl.program.
-        if len(stmt.targets) == 1 and _is_pld_call(stmt.value, "alloc_window_buffer"):
+        if len(stmt.targets) == 1 and (
+            _is_pld_call(stmt.value, "alloc_window_buffer")
+            or _is_dump_call(stmt.value, "alloc_window_buffer")
+        ):
             self._parse_alloc_window_buffer_assignment(stmt.targets[0], stmt.value)
             return
 
@@ -2298,11 +2372,12 @@ class ASTParser:
         - User can't pass ``name=`` (it's parser-injected from the LHS).
         """
         span = self.span_tracker.get_span(value)
+        is_printed = _is_dump_call(value, "alloc_window_buffer")
 
         in_device_scope = any(
             self._is_inside_scope(kind) for kind in (ir.ScopeKind.InCore, ir.ScopeKind.Spmd)
         )
-        if self._func_level != ir.Level.HOST or in_device_scope:
+        if not is_printed and (self._func_level != ir.Level.HOST or in_device_scope):
             raise ParserSyntaxError(
                 "pld.tensor.alloc_window_buffer() can only be called in HOST orchestration "
                 "context (not inside InCore / SPMD scopes); "
@@ -2322,16 +2397,18 @@ class ASTParser:
 
         name = target.id
 
-        if name in self._alloc_window_buffer_names:
+        if not is_printed and name in self._alloc_window_buffer_names:
             raise ParserSyntaxError(
                 f"pld.tensor.alloc_window_buffer name '{name}' is already declared in this program",
                 span=span,
                 hint="Each window buffer must have a globally unique name across all functions",
             )
 
-        args = [self._parse_op_positional_arg(a) for a in value.args]
+        args = [
+            self.parse_expression(a) if is_printed else self._parse_op_positional_arg(a) for a in value.args
+        ]
         user_kwargs = self._parse_op_kwargs(value)
-        if "name" in user_kwargs:
+        if "name" in user_kwargs and not is_printed:
             raise ParserSyntaxError(
                 "pld.tensor.alloc_window_buffer 'name' kwarg cannot be passed explicitly — "
                 f"it is auto-derived from the assignment LHS ('{name}')",
@@ -2339,17 +2416,31 @@ class ASTParser:
                 hint="Drop the 'name=...' kwarg; the LHS variable name becomes the buffer name",
             )
 
-        # Route through invoke_dsl — same path as _dispatch_op. Arity, size
-        # type, unknown kwargs are validated by the DSL wrapper / IR / C++.
-        alloc_call = invoke_dsl(
-            _dsl_pld.alloc_window_buffer,
-            args,
-            {**user_kwargs, "name": name},
-            span,
-        )
+        # Printed snapshots retain their fields directly. Authoring syntax goes
+        # through invoke_dsl for the usual arity, size, and keyword validation.
+        if is_printed:
+            alloc_call = ir.Call(
+                ir.get_op("pld.tensor.alloc_window_buffer"),
+                args,
+                user_kwargs,
+                self._parse_op_attrs(value) or {},
+                ir.PtrType(),
+                span,
+            )
+        else:
+            alloc_call = invoke_dsl(
+                _dsl_pld.alloc_window_buffer,
+                args,
+                {"name": name, **user_kwargs},
+                span,
+            )
 
         self._alloc_window_buffer_names.add(name)
-        var = self._assign_or_let(name, alloc_call, span)
+        var = self.type_resolver.interned_base_ptr(name)
+        if var is None:
+            var = self._assign_or_let(name, alloc_call, span)
+        else:
+            self.builder.emit(ir.AssignStmt(var, alloc_call, span))
         self.scope_manager.define_var(name, var, span=span)
 
     def _parse_subscript_assignment(self, target: ast.Subscript, value_node: ast.expr) -> None:
@@ -2771,8 +2862,9 @@ class ASTParser:
           for (vars,) in pl.while_(init_values=(...,)):
               pl.cond(condition)
 
-        Both patterns also work with pl.parallel() for parallel loops.
-        pl.unroll() is for compile-time loop unrolling (no init_values).
+        Both patterns also work with pl.parallel() and pl.unroll(). Explicit
+        init_values on pl.unroll() represent transitional SSA IR; UnrollLoops
+        still requires non-SSA input and normally runs before ConvertToSSA.
         Pattern B produces a ForStmt without iter_args/return_vars/yield.
         The C++ ConvertToSSA pass handles converting to SSA form.
         """
@@ -2810,12 +2902,6 @@ class ASTParser:
         # later generic failures in the UnrollLoops C++ pass.
         # Note: negative literals like -1 become ir.Neg(ir.ConstInt(1)).
         if iterator_type == "unroll":
-            if range_args["init_values"]:
-                raise ParserSyntaxError(
-                    "pl.unroll() cannot be combined with init_values",
-                    span=self.span_tracker.get_span(iter_call),
-                    hint="Use pl.range() to carry state across iterations.",
-                )
             for _bound_name in ("start", "stop", "step"):
                 _bound_value = range_args.get(_bound_name)
                 if _bound_value is not None and not _is_const_int(_bound_value):
@@ -4182,12 +4268,15 @@ class ASTParser:
             )
         return value.value
 
-    def _parse_scope_name_hint(self, value: ast.expr, func_name: str) -> str:
+    def _parse_scope_name_hint(
+        self, value: ast.expr, func_name: str, *, require_identifier: bool = True
+    ) -> str:
         """Extract and validate a scope name hint from an AST expression.
 
         Args:
             value: AST expression node for the name_hint value
             func_name: Function name for error messages (e.g. "pl.at()")
+            require_identifier: Whether the name may become an outlined function identifier.
 
         Returns:
             Validated name hint string.
@@ -4199,7 +4288,11 @@ class ASTParser:
                 hint='Use name_hint="my_scope_name"',
             )
         name_hint = value.value
-        if name_hint and (not name_hint.isidentifier() or _keyword_mod.iskeyword(name_hint)):
+        if (
+            require_identifier
+            and name_hint
+            and (not name_hint.isidentifier() or _keyword_mod.iskeyword(name_hint))
+        ):
             raise ParserSyntaxError(
                 f"{func_name} 'name_hint' must be a valid non-keyword identifier, got {name_hint!r}",
                 span=self.span_tracker.get_span(value),
@@ -4217,33 +4310,48 @@ class ASTParser:
         """
         if context_expr.args:
             raise ParserSyntaxError(
-                "pl.scope() takes only a 'mode=' keyword, not positional arguments",
+                "pl.scope() takes only 'mode=' and 'name_hint=' keywords, not positional arguments",
                 span=self.span_tracker.get_span(stmt),
                 hint="Use 'with pl.scope():' or 'with pl.scope(mode=pl.ScopeMode.MANUAL):'.",
             )
         manual = False
+        name_hint = ""
         for kw in context_expr.keywords:
             if kw.arg == "mode":
                 manual = extract_enum_value(kw.value, SCOPE_MODE_MAP, "ScopeMode", "pl.ScopeMode")
+            elif kw.arg == "name_hint":
+                name_hint = self._parse_scope_name_hint(kw.value, "pl.scope()", require_identifier=False)
             else:
                 raise ParserSyntaxError(
                     f"pl.scope() got an unexpected keyword '{kw.arg}'",
                     span=self.span_tracker.get_span(stmt),
-                    hint="The only accepted keyword is mode=pl.ScopeMode.AUTO|MANUAL.",
+                    hint='Use mode=pl.ScopeMode.AUTO|MANUAL and/or name_hint="label".',
                 )
-        self._emit_runtime_scope(stmt, manual=manual)
+        self._emit_runtime_scope(stmt, manual=manual, name_hint=name_hint)
 
     def _parse_manual_scope(self, stmt: ast.With, context_expr: ast.Call) -> None:
         """Parse ``with pl.manual_scope():`` — an alias for ``pl.scope(mode=MANUAL)``."""
-        if context_expr.args or context_expr.keywords:
+        if context_expr.args:
             raise ParserSyntaxError(
-                "pl.manual_scope() does not accept arguments",
+                "pl.manual_scope() does not accept positional arguments",
                 span=self.span_tracker.get_span(stmt),
                 hint="Use 'with pl.manual_scope():' (or 'with pl.scope(mode=pl.ScopeMode.MANUAL):').",
             )
-        self._emit_runtime_scope(stmt, manual=True)
+        name_hint = ""
+        for kw in context_expr.keywords:
+            if kw.arg == "name_hint":
+                name_hint = self._parse_scope_name_hint(
+                    kw.value, "pl.manual_scope()", require_identifier=False
+                )
+            else:
+                raise ParserSyntaxError(
+                    f"pl.manual_scope() got an unexpected keyword '{kw.arg}'",
+                    span=self.span_tracker.get_span(stmt),
+                    hint='The only accepted keyword is name_hint="label".',
+                )
+        self._emit_runtime_scope(stmt, manual=True, name_hint=name_hint)
 
-    def _emit_runtime_scope(self, stmt: ast.With, manual: bool) -> None:
+    def _emit_runtime_scope(self, stmt: ast.With, manual: bool, name_hint: str = "") -> None:
         """Build a RuntimeScopeStmt for a ``with pl.scope(...)`` / ``pl.manual_scope()`` block.
 
         Enforces the scope-placement rules:
@@ -4263,7 +4371,7 @@ class ASTParser:
                 )
             self._manual_scope_depth += 1
             try:
-                self._parse_scope_body(stmt, ir.ScopeKind.Runtime, span, manual=True)
+                self._parse_scope_body(stmt, ir.ScopeKind.Runtime, span, manual=True, name_hint=name_hint)
             finally:
                 self._manual_scope_depth -= 1
             return
@@ -4282,7 +4390,7 @@ class ASTParser:
                 span=span,
                 hint="The runtime forbids AUTO scope nested in MANUAL scope; move it outside.",
             )
-        self._parse_scope_body(stmt, ir.ScopeKind.Runtime, span, manual=False)
+        self._parse_scope_body(stmt, ir.ScopeKind.Runtime, span, manual=False, name_hint=name_hint)
 
     def _parse_legacy_scope(
         self,
@@ -4306,18 +4414,32 @@ class ASTParser:
                     span=self.span_tracker.get_span(stmt),
                     hint=f"Use 'with pl.{func_attr}():'",
                 )
+            dump_vars: list[ir.Var] = []
+            seen_dumps = False
             for kw in context_expr.keywords:
                 if kw.arg == "name_hint":
                     name_hint = self._parse_scope_name_hint(kw.value, f"pl.{func_attr}()")
+                elif kw.arg == "dumps":
+                    dump_vars = self._parse_scope_dumps_once(kw, "pl.cluster", seen_dumps)
+                    seen_dumps = True
                 else:
                     raise ParserSyntaxError(
                         f"pl.{func_attr}() got unexpected keyword argument '{kw.arg}'",
                         span=self.span_tracker.get_span(stmt),
-                        hint="Supported keyword: 'name_hint'. For SPMD dispatch, use pl.spmd(4):",
+                        hint="Supported keywords: 'name_hint', 'dumps'. For SPMD dispatch, use pl.spmd(4):",
                     )
             scope_kind = scope_kind_map[func_attr]
             span = self.span_tracker.get_span(stmt)
-            self._parse_scope_body(stmt, scope_kind, span, name_hint=name_hint)
+            # ``dumps=`` marks tensors for selective dump on the Group dispatch the
+            # cluster outlines to — the same ``dump_vars`` carrier a forward-sticky
+            # ``pl.dump_tag`` merges in, and the surface the printer emits it back as.
+            self._parse_scope_body(
+                stmt,
+                scope_kind,
+                span,
+                name_hint=name_hint,
+                attrs=[("dump_vars", dump_vars)] if dump_vars else None,
+            )
             return
         self._parse_spmd_scope(stmt, context_expr, scope_kind_map, optional_vars=optional_vars)
 
@@ -4435,6 +4557,7 @@ class ASTParser:
             "name_hint",
             "optimizations",
             "deps",
+            "dumps",
             "allow_early_resolve",
             "predicate",
         }
@@ -4475,17 +4598,26 @@ class ASTParser:
         *,
         usage_hint: str,
     ) -> tuple[
-        "ir.Expr", bool, str, "ir.SplitMode | None", "int | None", "list[ir.Var]", bool, "ir.Expr | None"
+        "ir.Expr",
+        bool,
+        str,
+        "ir.SplitMode | None",
+        "int | None",
+        "list[ir.Var]",
+        bool,
+        "ir.Expr | None",
+        "list[ir.Var]",
     ]:
         """Parse the ``pl.spmd(core_num, *, sync_start=, name_hint=, optimizations=, deps=, ...)`` arguments.
 
         Also accepts ``allow_early_resolve=`` (the speculative early-dispatch
-        hint) and ``predicate=`` (the dispatch predicate). The first positional
-        argument is ``core_num`` (range-like). Returns
-        ``(core_num, sync_start, name_hint, split_mode, split_slot_num, dep_vars,
-        allow_early_resolve, predicate)`` with ``sync_start`` /
-        ``allow_early_resolve`` defaulting to ``False``, ``split_mode`` /
-        ``split_slot_num`` / ``predicate`` to ``None``, and ``dep_vars`` to ``[]``.
+        hint), ``predicate=`` (the dispatch predicate) and ``dumps=`` (selective
+        tensor dump). The first positional argument is ``core_num`` (range-like).
+        Returns ``(core_num, sync_start, name_hint, split_mode, split_slot_num,
+        dep_vars, allow_early_resolve, predicate, dump_vars)`` with
+        ``sync_start`` / ``allow_early_resolve`` defaulting to ``False``,
+        ``split_mode`` / ``split_slot_num`` / ``predicate`` to ``None``, and
+        ``dep_vars`` / ``dump_vars`` to ``[]``.
 
         ``optimizations=[...]`` accepts only ``pl.split(MODE)`` — see
         :meth:`_parse_spmd_optimizations_list`.
@@ -4512,6 +4644,15 @@ class ASTParser:
         outliner synthesises a TaskId Var when the scope has none) and is
         rejected by the same cluster-nesting guard. The producer-in-``deps=``
         contract is checked below, once ``dep_vars`` is resolved.
+
+        ``dumps=[t, ...]`` marks tensors for selective dump on the grid dispatch,
+        resolved via :meth:`_parse_scope_dumps_kwarg` exactly as on ``pl.at``. It
+        rides on the ``SpmdScopeStmt`` (never on an auto-synthesised InCore
+        carrier) — which is also where the printer reads it back — and the Spmd
+        outliner moves it onto the synthesised dispatch. Unlike the Submit-only
+        kwargs it is legal on a ``pl.cluster()``-nested scope:
+        ``OutlineClusterScopes`` lifts it onto the Group dispatch together with
+        the launch spec.
         """
         if len(call.args) > 1:
             raise ParserSyntaxError(
@@ -4527,6 +4668,8 @@ class ASTParser:
         split_mode: ir.SplitMode | None = None
         split_slot_num: int | None = None
         deps_kw: ast.keyword | None = None
+        dump_vars: list[ir.Var] = []
+        seen_dumps = False
         allow_early_resolve: bool = False
         predicate: ir.Expr | None = None
         for kw in call.keywords:
@@ -4547,6 +4690,9 @@ class ASTParser:
                 split_mode, split_slot_num = self._parse_spmd_optimizations_list(kw.value)
             elif kw.arg == "deps":
                 deps_kw = kw
+            elif kw.arg == "dumps":
+                dump_vars = self._parse_scope_dumps_once(kw, "pl.spmd", seen_dumps)
+                seen_dumps = True
             elif kw.arg == "allow_early_resolve":
                 allow_early_resolve = self._parse_spmd_bool_literal_kwarg(kw, usage_hint)
             elif kw.arg == "predicate":
@@ -4581,6 +4727,7 @@ class ASTParser:
             dep_vars,
             allow_early_resolve,
             predicate,
+            dump_vars,
         )
 
     def _reject_spmd_submit_only_kwargs_in_cluster(
@@ -4627,20 +4774,18 @@ class ASTParser:
         allow_early_resolve: bool,
         predicate: "ir.Expr | None",
         task_id_var: "ir.Var | None" = None,
+        dump_vars: "list[ir.Var] | None" = None,
     ) -> "list[tuple[str, Any]]":
         """Build a ``SpmdScopeStmt``'s attr list in canonical order.
 
         The single source of the ordering shared by all three ``pl.spmd`` forms:
-        ``manual_dep_edges``, ``task_id_var`` (``as tid`` only), then
-        ``allow_early_resolve``, then ``predicate`` — mirroring
-        :meth:`_parse_at_meta` for ``pl.at`` scopes.
-
-        **The order is load-bearing.** ``structural_equal`` compares scope attrs
-        positionally, so a print -> reparse cycle only round-trips while this
-        matches the printer's emission order (``PrintScopeDepsAttr`` ->
-        ``PrintScopeTaskIdVarSuffix`` -> ``PrintScopeAllowEarlyResolveAttr`` ->
-        ``PrintScopePredicateAttr`` in ``python_printer.cpp``). Keeping it in one
-        place is what makes adding a kwarg a two-file change instead of a
+        ``manual_dep_edges``, ``dump_vars``, ``task_id_var`` (``as tid`` only),
+        then ``allow_early_resolve``, then ``predicate`` — mirroring
+        :meth:`_parse_at_meta` for ``pl.at`` scopes and the printer's emission
+        order in ``python_printer.cpp``. ``structural_equal`` matches attrs by
+        key, so the order is not needed for a print -> reparse round-trip; one
+        canonical order keeps freshly parsed IR deterministic, and building it in
+        one place is what makes adding a kwarg a two-file change instead of a
         four-site one.
 
         Each entry is omitted when unset, so a plain ``with pl.spmd(n):`` yields
@@ -4649,6 +4794,8 @@ class ASTParser:
         attrs: list[tuple[str, Any]] = []
         if dep_vars:
             attrs.append(("manual_dep_edges", dep_vars))
+        if dump_vars:
+            attrs.append(("dump_vars", dump_vars))
         if task_id_var is not None:
             attrs.append(("task_id_var", task_id_var))
         if allow_early_resolve:
@@ -4999,6 +5146,7 @@ class ASTParser:
             dep_vars,
             allow_early_resolve,
             predicate,
+            dump_vars,
         ) = self._parse_spmd_kwargs(stmt, context_expr, usage_hint=with_hint)
         scope_kind = scope_kind_map["spmd"]
         span = self.span_tracker.get_span(stmt)
@@ -5016,6 +5164,7 @@ class ASTParser:
                 dep_vars,
                 allow_early_resolve,
                 predicate,
+                dump_vars,
                 optional_vars,
             )
             return
@@ -5030,7 +5179,9 @@ class ASTParser:
         self._reject_spmd_submit_only_kwargs_in_cluster(dep_vars, allow_early_resolve, predicate, span)
         # No task_id_var — this form captures none; the rest of the canonical
         # order is shared with the other two forms.
-        spmd_attrs = self._build_spmd_scope_attrs(dep_vars, allow_early_resolve, predicate)
+        spmd_attrs = self._build_spmd_scope_attrs(
+            dep_vars, allow_early_resolve, predicate, dump_vars=dump_vars
+        )
 
         # No ``as tid``: the plain with-form. Any ``deps=`` rides on the scope as
         # ``manual_dep_edges`` and the Spmd outliner synthesises the TaskId Var it
@@ -5062,6 +5213,7 @@ class ASTParser:
         dep_vars: "list[ir.Var]",
         allow_early_resolve: bool,
         predicate: "ir.Expr | None",
+        dump_vars: "list[ir.Var]",
         optional_vars: "ast.expr",
     ) -> None:
         """Parse ``with pl.spmd(n, deps=[...]) as tid:`` capturing the dispatch TaskId.
@@ -5107,7 +5259,9 @@ class ASTParser:
         # its indices), which ConvertToSSA versions via SubstScopeAttrs.
         tid_var = self.builder.var(optional_vars.id, ir.ScalarType(DataType.TASK_ID), span=span)
         self.scope_manager.define_var(optional_vars.id, tid_var, span=span)
-        scope_attrs = self._build_spmd_scope_attrs(dep_vars, allow_early_resolve, predicate, tid_var)
+        scope_attrs = self._build_spmd_scope_attrs(
+            dep_vars, allow_early_resolve, predicate, tid_var, dump_vars=dump_vars
+        )
 
         # Emit the transient ``AssignStmt(tid, system.task_invalid())`` placeholder
         # one stmt BEFORE the scope so ConvertToSSA has a def for the tid Var; the
@@ -5224,6 +5378,7 @@ class ASTParser:
             dep_vars,
             allow_early_resolve,
             predicate,
+            dump_vars,
         ) = self._parse_spmd_kwargs(stmt, iter_call, usage_hint=spmd_hint)
         spmd_name_hint, incore_name_hint = _split_spmd_for_loop_name_hints(name_hint)
 
@@ -5234,7 +5389,9 @@ class ASTParser:
         # a Submit, so reject them there (mirrors the with-form / as-tid guards).
         self._reject_spmd_submit_only_kwargs_in_cluster(dep_vars, allow_early_resolve, predicate, span)
         # No task_id_var — the for-form captures none (see the with-form).
-        spmd_attrs = self._build_spmd_scope_attrs(dep_vars, allow_early_resolve, predicate)
+        spmd_attrs = self._build_spmd_scope_attrs(
+            dep_vars, allow_early_resolve, predicate, dump_vars=dump_vars
+        )
         # Merge forward-sticky pl.dump_tag tensors onto the auto-outlined InCore
         # scope — the kernel the loop body lowers to. The with-form (pl.at /
         # pl.spmd / pl.cluster) routes through _parse_scope_body for this; the
@@ -5464,8 +5621,9 @@ class ASTParser:
         """Merge forward-sticky ``pl.dump_tag`` tensors into a scope's dump_vars attr.
 
         The single injection point for the scope-level selective-dump carrier on
-        first parse — the explicit / round-trip ``dumps=`` surface is handled
-        separately by :meth:`_parse_at_meta`. Both the ``pl.at`` and the
+        first parse — the explicit / round-trip ``dumps=`` surface (on ``pl.at`` /
+        ``pl.spmd`` / ``pl.cluster`` / ``pl.graph``) is handled separately by
+        :meth:`_parse_scope_dumps_kwarg`, and merged here with the tags. Both the ``pl.at`` and the
         ``pl.cluster`` paths route through
         :meth:`_parse_scope_body`, so attaching here covers every scope kind that
         becomes a kernel dispatch. Runtime scopes (``pl.manual_scope`` /
@@ -5628,13 +5786,23 @@ class ASTParser:
                 span=span,
                 hint="Use 'with pl.graph(\"decoder_layer\"):'",
             )
-        if context_expr.keywords:
-            unexpected = context_expr.keywords[0].arg or "**kwargs"
-            raise ParserSyntaxError(
-                f"pl.graph() got unexpected keyword argument '{unexpected}'",
-                span=span,
-                hint="pl.graph() takes only the region name: 'with pl.graph(\"decoder_layer\"):'",
-            )
+        # ``dumps=`` marks tensors for selective dump on the Graph task the region
+        # outlines to (codegen emits it on the graph dispatch itself, distinct from
+        # the kernel dispatches recorded inside) — the same ``dump_vars`` carrier a
+        # forward-sticky ``pl.dump_tag`` merges in, and the surface the printer
+        # emits it back as.
+        dump_vars: list[ir.Var] = []
+        seen_dumps = False
+        for kw in context_expr.keywords:
+            if kw.arg != "dumps":
+                raise ParserSyntaxError(
+                    f"pl.graph() got unexpected keyword argument '{kw.arg or '**kwargs'}'",
+                    span=span,
+                    hint="pl.graph() takes the region name and an optional `dumps=[...]`: "
+                    "'with pl.graph(\"decoder_layer\"):'",
+                )
+            dump_vars = self._parse_scope_dumps_once(kw, "pl.graph", seen_dumps)
+            seen_dumps = True
 
         name = self._parse_scope_name_hint(context_expr.args[0], "pl.graph()")
         if not name:
@@ -5644,7 +5812,13 @@ class ASTParser:
                 hint="The name becomes the recorded graph's symbol: 'with pl.graph(\"decoder_layer\"):'",
             )
 
-        self._parse_scope_body(stmt, ir.ScopeKind.Graph, span, name_hint=name)
+        self._parse_scope_body(
+            stmt,
+            ir.ScopeKind.Graph,
+            span,
+            name_hint=name,
+            attrs=[("dump_vars", dump_vars)] if dump_vars else None,
+        )
 
     def _parse_at_scope(
         self, stmt: ast.With, context_expr: ast.Call, optional_vars: "ast.expr | None" = None
@@ -5917,7 +6091,7 @@ class ASTParser:
         # :meth:`_parse_scope_body` (the single injection point shared by the
         # ``pl.at`` and ``pl.cluster`` paths), so it is
         # not consulted here.
-        dump_vars: list[ir.Var] = self._parse_at_dumps_kwarg(dumps_kw) if dumps_kw else []
+        dump_vars: list[ir.Var] = self._parse_scope_dumps_kwarg(dumps_kw, "pl.at") if dumps_kw else []
 
         if (
             deps_kw is None
@@ -6036,8 +6210,22 @@ class ASTParser:
             resolved.append(var)
         return resolved
 
-    def _parse_at_dumps_kwarg(self, kw: "ast.keyword") -> list[ir.Var]:
-        """Resolve ``pl.at(dumps=[t1, t2])`` entries to outer-scope tensor Vars.
+    def _parse_scope_dumps_once(self, kw: "ast.keyword", api: str, seen: bool) -> list[ir.Var]:
+        """Reject a duplicate scope ``dumps=`` before resolving its entries."""
+        if seen:
+            raise ParserSyntaxError(
+                f"{api}() got multiple values for argument 'dumps'",
+                span=self.span_tracker.get_span(kw),
+            )
+        return self._parse_scope_dumps_kwarg(kw, api)
+
+    def _parse_scope_dumps_kwarg(self, kw: "ast.keyword", api: str) -> list[ir.Var]:
+        """Resolve a scope's ``dumps=[t1, t2]`` entries to outer-scope tensor Vars.
+
+        Shared by every scope construct with a ``dumps=`` kwarg — ``pl.at``,
+        ``pl.spmd``, ``pl.cluster`` and ``pl.graph`` — each of which may carry
+        ``kAttrDumpVars``; ``api`` (e.g. ``"pl.at"``) names the construct in
+        error messages.
 
         Mirrors :meth:`_parse_at_no_dep_args_kwarg`: each entry must be a bare
         Name resolving to a Tensor-typed Var. ``dumps=`` is the explicit
@@ -6054,7 +6242,7 @@ class ASTParser:
         """
         if not isinstance(kw.value, (ast.List, ast.Tuple)):
             raise ParserTypeError(
-                "pl.at(dumps=...) must be a list literal of tensor names",
+                f"{api}(dumps=...) must be a list literal of tensor names",
                 span=self.span_tracker.get_span(kw),
                 hint="Use `dumps=[t1, t2]` with bare tensor names visible to the enclosing function.",
             )
@@ -6064,7 +6252,7 @@ class ASTParser:
         for elt in kw.value.elts:
             if not isinstance(elt, ast.Name):
                 raise ParserTypeError(
-                    "pl.at(dumps=[...]) entries must be bare tensor names",
+                    f"{api}(dumps=[...]) entries must be bare tensor names",
                     span=self.span_tracker.get_span(elt),
                     hint="Use `dumps=[t]` where `t` is a tensor variable visible "
                     "to the enclosing function scope.",
@@ -6072,25 +6260,72 @@ class ASTParser:
             var = self.scope_manager.lookup_var(elt.id)
             if var is None:
                 raise ParserTypeError(
-                    f"pl.at(dumps=[...]) references unknown name '{elt.id}'",
+                    f"{api}(dumps=[...]) references unknown name '{elt.id}'",
                     span=self.span_tracker.get_span(elt),
                     hint="Each entry must resolve to a tensor visible in the enclosing function scope.",
                 )
             if not isinstance(var.type, ir.TensorType):
                 raise ParserTypeError(
-                    f"pl.at(dumps=[...]) entry '{elt.id}' is not a tensor (got type {var.type})",
+                    f"{api}(dumps=[...]) entry '{elt.id}' is not a tensor (got type {var.type})",
                     span=self.span_tracker.get_span(elt),
                     hint="Only tensors can be selectively dumped.",
                 )
             if id(var) in seen:
                 raise ParserTypeError(
-                    f"pl.at(dumps=[...]) lists '{elt.id}' more than once",
+                    f"{api}(dumps=[...]) lists '{elt.id}' more than once",
                     span=self.span_tracker.get_span(elt),
                     hint="Each tensor may appear at most once in `dumps=`.",
                 )
             seen.add(id(var))
             resolved.append(var)
         return resolved
+
+    def _parse_comm_domain_scope(self, stmt: ast.With, call: ast.Call) -> None:
+        """Restore a printed scope, binding its slots after parsing the body."""
+        span = self.span_tracker.get_span(stmt)
+        if call.args or stmt.items[0].optional_vars is not None:
+            raise ParserSyntaxError("comm_domain accepts keyword arguments and no 'as' target", span=span)
+        keywords: dict[str, ast.expr] = {}
+        for keyword in call.keywords:
+            if keyword.arg not in {"name", "devices", "slots", "attrs"} or keyword.arg in keywords:
+                raise ParserSyntaxError("Unknown or duplicate comm_domain keyword", span=span)
+            keywords[keyword.arg] = keyword.value
+        if not {"name", "devices", "slots"} <= keywords.keys():
+            raise ParserSyntaxError("comm_domain requires name, devices, and slots", span=span)
+        name_node, devices_node, slots_node = (keywords[key] for key in ("name", "devices", "slots"))
+        if not isinstance(name_node, ast.Constant) or not isinstance(name_node.value, str):
+            raise ParserSyntaxError("comm_domain name must be a string literal", span=span)
+        if not isinstance(devices_node, ast.List) or any(
+            not isinstance(device, ast.Constant) or type(device.value) is not int
+            for device in devices_node.elts
+        ):
+            raise ParserSyntaxError("comm_domain devices must be a list of integer literals", span=span)
+        if not isinstance(slots_node, ast.List):
+            raise ParserSyntaxError(
+                "comm_domain slots must be a list of window_buffer descriptors", span=span
+            )
+        for descriptor in slots_node.elts:
+            self.type_resolver.register_window_buffer(descriptor)
+        devices = [cast(int, cast(ast.Constant, device).value) for device in devices_node.elts]
+        attrs: list[tuple[str, Any]] = []
+        slots: list[ir.WindowBuffer] = []
+        with self.builder.comm_domain_scope(devices, slots, name_node.value, span, attrs):
+            with self._scope_kind_context(ir.ScopeKind.CommDomain):
+                self.scope_manager.enter_scope("scope")
+                self._parse_body_siblings(stmt.body)
+                if "attrs" in keywords:
+                    attrs_node = keywords["attrs"]
+                    if not isinstance(attrs_node, ast.Dict):
+                        raise ParserSyntaxError("comm_domain attrs must be a dictionary literal", span=span)
+                    for key, value in zip(attrs_node.keys, attrs_node.values):
+                        if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                            raise ParserSyntaxError(
+                                "comm_domain attr names must be string literals", span=span
+                            )
+                        attrs.append((key.value, self._parse_attr_value("comm_domain", key.value, value)))
+                slots.extend(self.type_resolver.resolve_window_buffer(node) for node in slots_node.elts)
+                self._discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
+                self.scope_manager.exit_scope(leak_vars=True)
 
     def parse_with_statement(self, stmt: ast.With) -> None:
         """Parse with statement for scope contexts.
@@ -6120,6 +6355,10 @@ class ASTParser:
         item = stmt.items[0]
         context_expr = item.context_expr
         optional_vars = item.optional_vars  # the ``as <target>`` clause, if any
+
+        if _is_dump_call(context_expr, "comm_domain"):
+            self._parse_comm_domain_scope(stmt, context_expr)
+            return
 
         # Map DSL function names to ScopeKind values
         _SCOPE_KIND_MAP = {
@@ -6478,6 +6717,10 @@ class ASTParser:
             ast.Div: ir.truediv,
             ast.FloorDiv: ir.floordiv,
             ast.Mod: ir.mod,
+            ast.Pow: ir.pow,
+            ast.BitAnd: ir.bit_and,
+            ast.BitOr: ir.bit_or,
+            ast.BitXor: ir.bit_xor,
             ast.LShift: ir.bit_shift_left,
             ast.RShift: ir.bit_shift_right,
         }
@@ -6487,7 +6730,7 @@ class ASTParser:
             raise UnsupportedFeatureError(
                 f"Unsupported binary operator: {op_type.__name__}",
                 span=self.span_tracker.get_span(binop),
-                hint="Use supported operators: +, -, *, /, //, %, <<, >>",
+                hint="Use supported operators: +, -, *, /, //, %, **, &, |, ^, <<, >>",
             )
 
         return op_map[op_type](left, right, span)
@@ -6619,6 +6862,9 @@ class ASTParser:
         """
         func = call.func
 
+        if _is_dump_call(call):
+            return self._parse_dump_call(call)
+
         # Handle pl.yield_() specially
         if isinstance(func, ast.Attribute) and func.attr == "yield_":
             return self.parse_yield_call(call)
@@ -6671,6 +6917,77 @@ class ASTParser:
             hint="Use pl.* operations, pl.yield_(), self.method() for cross-function calls, "
             "or call an external @pl.function / @pl.inline by name",
         )
+
+    def _parse_recorded_call(self, call: ast.Call) -> ir.Call:
+        """Restore a Call snapshot without repeating type inference."""
+        span = self.span_tracker.get_span(call)
+        if len(call.args) != 3 or not isinstance(call.args[1], ast.List):
+            raise ParserSyntaxError(
+                "_dump.call requires an operator, an argument list, and a result type", span=span
+            )
+        op_node, args_node, type_node = call.args
+        if isinstance(op_node, ast.Constant) and isinstance(op_node.value, str):
+            op = ir.get_op(op_node.value)
+        elif (
+            isinstance(op_node, ast.Attribute)
+            and isinstance(op_node.value, ast.Name)
+            and op_node.value.id == "self"
+            and op_node.attr in self.global_vars
+        ):
+            op = self.global_vars[op_node.attr]
+        else:
+            raise ParserSyntaxError("_dump.call requires a registered op name or a program method", span=span)
+        result_type = self.type_resolver.resolve_type(type_node)
+        if isinstance(result_type, list):
+            result_type = ir.TupleType(result_type)
+        metadata: dict[str, dict[str, Any]] = {"kwargs": {}, "attrs": {}}
+        seen: set[str] = set()
+        for keyword in call.keywords:
+            if keyword.arg not in metadata or keyword.arg in seen or not isinstance(keyword.value, ast.Dict):
+                raise ParserSyntaxError("_dump.call accepts unique kwargs and attrs dictionaries", span=span)
+            seen.add(keyword.arg)
+            values = metadata[keyword.arg]
+            for key, value in zip(keyword.value.keys, keyword.value.values):
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or key.value in values:
+                    raise ParserSyntaxError(
+                        "_dump.call metadata keys must be unique string literals", span=span
+                    )
+                values[key.value] = self._parse_attr_value("_dump.call", key.value, value)
+        assert isinstance(args_node, ast.List)
+        args = [self.parse_expression(arg) for arg in args_node.elts]
+        return ir.Call(op, args, metadata["kwargs"], metadata["attrs"], result_type, span)
+
+    def _parse_dump_call(self, call: ast.Call) -> ir.Expr:
+        """Read private spellings that preserve the recorded IR structure."""
+        span = self.span_tracker.get_span(call)
+        if _is_dump_call(call, "call"):
+            return self._parse_recorded_call(call)
+        if _is_dump_call(call, "window_buffer") or _is_dump_call(call, "window_ref"):
+            return self.type_resolver.resolve_window_buffer(call)
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "logical_xor":
+            if len(call.args) != 2 or call.keywords:
+                raise ParserSyntaxError("logical_xor requires exactly two positional operands", span=span)
+            left, right = [self.parse_expression(arg) for arg in call.args]
+            if any(
+                not isinstance(expr.type, ir.ScalarType) or expr.type.dtype != DataType.BOOL
+                for expr in (left, right)
+            ):
+                raise ParserTypeError("logical_xor requires BOOL scalar operands", span=span)
+            return ir.Xor(left, right, DataType.BOOL, span)
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "float64":
+            if (
+                len(call.args) != 1
+                or call.keywords
+                or not isinstance(call.args[0], ast.Constant)
+                or not isinstance(call.args[0].value, str)
+            ):
+                raise ParserSyntaxError("float64 requires one hexadecimal string literal", span=span)
+            try:
+                value = _dump.float64(call.args[0].value)
+            except ValueError as exc:
+                raise ParserSyntaxError(str(exc), span=span) from exc
+            return ir.ConstFloat(value, DataType.DEFAULT_CONST_FLOAT, span)
+        raise ParserSyntaxError(f"Unknown IR dump expression: {ast.unparse(call.func)}", span=span)
 
     def parse_yield_call(self, call: ast.Call) -> ir.Expr:
         """Parse pl.yield_() call.
@@ -8282,6 +8599,16 @@ class ASTParser:
         from pypto.language.arg_direction import NAME_TO_DIRECTION  # noqa: PLC0415
 
         node_span = self.span_tracker.get_span(value_node)
+        if (
+            isinstance(value_node, ast.UnaryOp)
+            and isinstance(value_node.op, (ast.USub, ast.UAdd))
+            and isinstance(value_node.operand, ast.Constant)
+            and type(value_node.operand.value) in (int, float)
+        ):
+            # A sign is a UnaryOp in Python's AST, even for a scalar literal.
+            # Explicit pl.const(...) still takes the IR-expression path below.
+            value = cast(int | float, value_node.operand.value)
+            return -value if isinstance(value_node.op, ast.USub) else value
         if isinstance(value_node, ast.Constant):
             v = value_node.value
             # bool is a subclass of int, so this also covers True/False.
@@ -8551,7 +8878,7 @@ class ASTParser:
                         f"call to '{method_name}'",
                         span=elt_span,
                     )
-                if id(val) not in seen:  # dedup by identity, matching _parse_at_dumps_kwarg
+                if id(val) not in seen:  # dedup by identity, matching _parse_scope_dumps_kwarg
                     seen.add(id(val))
                     result.append(val)
             return result
@@ -8797,6 +9124,11 @@ class ASTParser:
                 kwargs[key] = self._resolve_attribute_kwarg(value)
             elif isinstance(value, ast.List):
                 kwargs[key] = self._resolve_list_kwarg(value)
+            elif _is_dump_call(value, "float64"):
+                # Same value semantics as a float literal in an op kwarg.
+                float_expr = self._parse_dump_call(value)
+                assert isinstance(float_expr, ir.ConstFloat)
+                kwargs[key] = float_expr.value
             else:
                 kwargs[key] = self.parse_expression(value)
         return kwargs
@@ -9503,7 +9835,7 @@ class ASTParser:
         """
         span = self.span_tracker.get_span(call)
 
-        if len(call.args) != 2:
+        if len(call.args) != 2 or call.keywords:
             raise ParserSyntaxError(
                 "pl.const() requires exactly 2 arguments: value and dtype",
                 span=span,
@@ -9512,6 +9844,13 @@ class ASTParser:
 
         # Extract numeric value from first argument (handles Constant and -Constant)
         value_node = call.args[0]
+        if _is_dump_call(value_node, "float64"):
+            value_expr = self._parse_dump_call(value_node)
+            assert isinstance(value_expr, ir.ConstFloat)
+            dtype = self.type_resolver.resolve_dtype(call.args[1])
+            if not dtype.is_float():
+                raise ParserTypeError("float64 constants require a floating-point dtype", span=span)
+            return ir.ConstFloat(value_expr.value, dtype, span)
         negate = False
         if isinstance(value_node, ast.UnaryOp) and isinstance(value_node.op, ast.USub):
             negate = True

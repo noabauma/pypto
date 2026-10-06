@@ -64,6 +64,7 @@ class IRBuilder:
         role: ir.Role | None = None,
         attrs: dict[str, Any] | None = None,
         requires_runtime_binding: bool = False,
+        ir_stage: ir.FunctionIRStage = ir.FunctionIRStage.Functional,
     ) -> Iterator["FunctionBuilder"]:
         """Context manager for building functions.
 
@@ -76,6 +77,7 @@ class IRBuilder:
             attrs: Function-level attributes dict (default: None)
             requires_runtime_binding: True for abstract SubWorkers (``...`` body)
                 whose implementation is bound at runtime (default: False)
+            ir_stage: Function body representation (default: Functional)
 
         Yields:
             FunctionBuilder: Helper object for building the function
@@ -94,7 +96,7 @@ class IRBuilder:
         self._begin_spans[ctx_id] = begin_span
 
         self._builder.begin_function(
-            name, begin_span, type, level, role, attrs or {}, requires_runtime_binding
+            name, begin_span, type, level, role, attrs or {}, requires_runtime_binding, ir_stage
         )
         builder_obj = FunctionBuilder(self)
         try:
@@ -327,6 +329,37 @@ class IRBuilder:
             result = self._builder.end_scope(combined_span)
             builder_obj._result = result
             del self._begin_spans[ctx_id]
+
+    @contextmanager
+    def comm_domain_scope(
+        self,
+        devices: list[int],
+        slots: list[ir.WindowBuffer],
+        name_hint: str,
+        span: ir.Span,
+        attrs: list[tuple[str, Any]] | None = None,
+    ) -> Iterator["ScopeBuilder"]:
+        """Build a communication scope, reading its slots when the body is complete.
+
+        The parser fills ``slots`` after parsing body-local allocation definitions.
+        An empty ``devices`` list represents all runtime devices.
+
+        Args:
+            devices: Ordered device indices, or an empty list for all devices.
+            slots: Window definitions, read on context exit.
+            name_hint: Communication-domain name.
+            span: Source span of the complete scope.
+            attrs: Scope metadata, read on context exit.
+
+        Yields:
+            A builder exposing the completed scope after context exit.
+        """
+        self._builder.begin_scope(ir.ScopeKind.CommDomain, span, name_hint=name_hint)
+        builder_obj = ScopeBuilder(self)
+        try:
+            yield builder_obj
+        finally:
+            builder_obj._result = self._builder.end_scope(span, devices, slots, attrs)
 
     @contextmanager
     def program(self, name: str, span: ir.Span | None = None) -> Iterator["ProgramBuilder"]:

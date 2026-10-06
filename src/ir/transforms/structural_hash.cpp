@@ -66,7 +66,10 @@ class StructuralHasher {
 
   explicit StructuralHasher(bool enable_auto_mapping) : enable_auto_mapping_(enable_auto_mapping) {}
 
-  result_type operator()(const IRNodePtr& node) { return HashNode(node); }
+  result_type operator()(const IRNodePtr& node) {
+    map_window_slots_ = IsA<Program>(node);
+    return HashNode(node);
+  }
 
   result_type operator()(const TypePtr& type) { return HashType(type); }
 
@@ -176,6 +179,10 @@ class StructuralHasher {
   }
 
   result_type VisitLeafField(const FunctionType& field) {
+    return static_cast<result_type>(std::hash<uint8_t>{}(static_cast<uint8_t>(field)));
+  }
+
+  result_type VisitLeafField(const FunctionIRStage& field) {
     return static_cast<result_type>(std::hash<uint8_t>{}(static_cast<uint8_t>(field)));
   }
 
@@ -427,6 +434,7 @@ class StructuralHasher {
   }
 
   bool enable_auto_mapping_;
+  bool map_window_slots_ = false;
   std::unordered_map<IRNodePtr, result_type> hash_value_map_;
   std::unordered_map<VarPtr, result_type> var_identity_map_;
   int64_t free_var_counter_ = 0;
@@ -598,6 +606,25 @@ StructuralHasher::result_type StructuralHasher::HashType(const TypePtr& type) {
     } else {
       h = hash_combine(h, static_cast<result_type>(0));  // indicate absence
     }
+  } else if (auto buffer_type = As<BufferType>(type)) {
+    h = hash_combine(h, static_cast<result_type>(buffer_type->shape_.size()));
+    for (int64_t dim : buffer_type->shape_) {
+      h = hash_combine(h, static_cast<result_type>(std::hash<int64_t>{}(dim)));
+    }
+    h = hash_combine(h, static_cast<result_type>(buffer_type->dtype_.Code()));
+    h = hash_combine(h, static_cast<result_type>(buffer_type->memory_space_));
+    h = hash_combine(h, static_cast<result_type>(buffer_type->valid_shape_.size()));
+    for (int64_t dim : buffer_type->valid_shape_) {
+      h = hash_combine(h, static_cast<result_type>(std::hash<int64_t>{}(dim)));
+    }
+    h = hash_combine(h, static_cast<result_type>(buffer_type->blayout_));
+    h = hash_combine(h, static_cast<result_type>(buffer_type->slayout_));
+    h = hash_combine(h, static_cast<result_type>(buffer_type->fractal_));
+    h = hash_combine(h, static_cast<result_type>(buffer_type->pad_));
+    h = hash_combine(h, static_cast<result_type>(buffer_type->compact_));
+  } else if (auto multi_buffer_type = As<MultiBufferType>(type)) {
+    h = hash_combine(h, HashType(multi_buffer_type->element_type_));
+    h = hash_combine(h, static_cast<result_type>(std::hash<int64_t>{}(multi_buffer_type->slot_count_)));
   } else if (auto tuple_type = As<TupleType>(type)) {
     h = hash_combine(h, static_cast<result_type>(tuple_type->types_.size()));
     for (const auto& t : tuple_type->types_) {
@@ -610,7 +637,7 @@ StructuralHasher::result_type StructuralHasher::HashType(const TypePtr& type) {
     h = hash_combine(h, static_cast<result_type>(std::hash<uint8_t>{}(array_type->dtype_.Code())));
     INTERNAL_CHECK(array_type->extent()) << "structural_hash encountered null extent in ArrayType";
     h = hash_combine(h, HashNode(array_type->extent()));
-  } else if (IsA<MemRefType>(type) || IsA<UnknownType>(type) || IsA<PtrType>(type) ||
+  } else if (IsA<MemRefType>(type) || IsA<UnknownType>(type) || IsA<VoidType>(type) || IsA<PtrType>(type) ||
              IsA<WindowBufferType>(type) || IsA<CommCtxType>(type) || IsA<PrefetchAsyncContextType>(type) ||
              IsA<AsyncEventType>(type) || IsA<AsyncSessionType>(type)) {
     // Singleton marker types (no fields beyond the type name hashed above).
@@ -648,6 +675,13 @@ StructuralHasher::result_type StructuralHasher::HashNode(const IRNodePtr& node) 
 
   result_type hash_value = 0;
   bool dispatched = false;
+
+  if (auto scope = As<CommDomainScopeStmt>(node); map_window_slots_ && scope) {
+    bool saved_mapping = enable_auto_mapping_;
+    enable_auto_mapping_ = true;
+    for (const auto& slot : scope->slots_) HashVarIdentity(slot);
+    enable_auto_mapping_ = saved_mapping;
+  }
 
   // MemRef needs special handling: dispatch for fields, then add Var mapping
   HASH_DISPATCH(MemRef)
@@ -701,8 +735,12 @@ StructuralHasher::result_type StructuralHasher::HashNode(const IRNodePtr& node) 
   };
 
   auto kind = node->GetKind();
-  if (kind == ObjectKind::MemRef || kind == ObjectKind::IterArg || kind == ObjectKind::Var ||
-      kind == ObjectKind::WindowBuffer) {
+  if (kind == ObjectKind::WindowBuffer) {
+    // A tensor type in the scope body may already have mapped this window at a
+    // definition site. Reuse that identity when the scope's slots are visited.
+    hash_value =
+        hash_combine(hash_value, HashVarIdentity(std::static_pointer_cast<const WindowBuffer>(node)));
+  } else if (kind == ObjectKind::MemRef || kind == ObjectKind::IterArg || kind == ObjectKind::Var) {
     hash_var_identity(static_cast<const Var*>(node.get())->UniqueId());
   }
 

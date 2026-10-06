@@ -21,7 +21,7 @@ These functions keep orchestration in PyPTO while relying on the installed
 runtime packages for two integration surfaces:
 
 - ``simpler`` provides the ``_task_interface`` nanobind C++ module.
-- ``simpler_setup`` provides the kernel compiler plus packaged runtime sources,
+- ``simpler_setup`` provides SDK toolchain metadata plus packaged runtime sources,
   binaries, and ``pto_isa.pin`` for non-source installs, and owns the only
   PTO-ISA resolver. In a source checkout, those assets come from the
   ``runtime/`` git submodule instead.
@@ -466,7 +466,11 @@ def _compile_and_assemble(
     with binary_context_lock(work_dir):
         if save_prebuilt:
             return _compile_and_assemble_locked(work_dir, platform, save_prebuilt=True)
-        return _compile_and_assemble_locked(work_dir, platform)
+        from pypto._cache_config import record_stats, time_stage  # noqa: PLC0415
+
+        record_stats(binary_builds=1)
+        with time_stage("build_ns"):
+            return _compile_and_assemble_locked(work_dir, platform)
 
 
 def _compile_and_assemble_locked(
