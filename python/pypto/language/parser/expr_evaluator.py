@@ -10,6 +10,7 @@
 """Centralized expression evaluator for resolving Python expressions against closure variables."""
 
 import ast
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from pypto.pypto_core import DataType, ir
@@ -17,6 +18,7 @@ from pypto.pypto_core import DataType, ir
 from ..typing.dynamic import DynVar
 from ..typing.scalar import Scalar
 from .diagnostics import BUG_CLASS_EXCEPTIONS, ParserTypeError
+from .span_tracker import get_span_or_unknown
 
 if TYPE_CHECKING:
     from .span_tracker import SpanTracker
@@ -64,6 +66,7 @@ class ExprEvaluator:
         self.closure_vars = closure_vars
         self.span_tracker = span_tracker
         self.dynvar_cache: dict[str, ir.Var] = {}
+        self._local_dynamic_symbols: dict[str, ir.Var] = {}
 
     def eval_expr(self, node: ast.expr) -> Any:
         """Evaluate an AST expression node against closure variables.
@@ -148,12 +151,17 @@ class ExprEvaluator:
             # overloading — keep the IR tree as-is (no constant folding).
             return value.expr
         if isinstance(value, (list, tuple)):
-            return ir.MakeTuple([self.python_value_to_ir(elt, span) for elt in value], span)
+            elements = [self.python_value_to_ir(elt, span) for elt in cast("Sequence[Any]", value)]
+            return ir.MakeTuple(elements, span)
         raise ParserTypeError(
             f"Unsupported closure variable type: {type(value).__name__}",
             span=span,
             hint="Closure variables must be int, float, bool, list, tuple, or IR expressions",
         )
+
+    def bind_local_dynamic_symbol(self, name: str, var: ir.Var) -> None:
+        """Override a symbol locally without synchronizing shared closure objects."""
+        self._local_dynamic_symbols[name] = var
 
     def get_or_create_dynvar(self, dv: DynVar, span: ir.Span) -> ir.Var:
         """Return a cached ir.Var for the given DynVar, creating one if needed.
@@ -161,6 +169,9 @@ class ExprEvaluator:
         This ensures the same DynVar always maps to the same ir.Var instance,
         so pointer-based shape compatibility checks succeed.
         """
+        local = self._local_dynamic_symbols.get(dv.name)
+        if local is not None:
+            return local
         cached = self.dynvar_cache.get(dv.name)
         if cached is not None:
             # Always re-sync the DynVar so a stale _ir_var from an earlier
@@ -199,10 +210,7 @@ class ExprEvaluator:
 
     def _get_span(self, node: ast.AST) -> "ir.Span":
         """Get span for an AST node, falling back to unknown."""
-        if self.span_tracker is not None:
-            return self.span_tracker.get_span(node)
-
-        return ir.Span.unknown()
+        return get_span_or_unknown(self.span_tracker, node)
 
 
 __all__ = ["ExprEvaluator"]

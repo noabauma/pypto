@@ -15,8 +15,9 @@ import inspect
 import linecache
 import sys
 import textwrap
+import types
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypeAlias, TypeVar, cast, overload
 
@@ -26,9 +27,18 @@ from pypto.pypto_core import ir
 
 from .ast_parser import ASTParser
 from .comment_extractor import extract_line_comments
-from .diagnostics import BUG_CLASS_EXCEPTIONS, ParserError, ParserSyntaxError, concise_error_message
+from .diagnostics import (
+    BUG_CLASS_EXCEPTIONS,
+    ParserError,
+    ParserSyntaxError,
+    ParserTypeError,
+    concise_error_message,
+)
+from .dispatch_semantics import validate_placement_callee
 from .enum_utils import FUNCTION_TYPE_MAP, LEVEL_MAP, ROLE_MAP, SPLIT_MODE_MAP, extract_enum_value
+from .parser_state import JIT_GRAPH_REBINDS_ATTR, JIT_SUBMIT_RETURNS_ATTR
 from .source_lookup import DuplicateClassDefinitionError, get_class_source_lines
+from .type_semantics import ParameterReturnDims, derive_return_types_from_body
 
 
 def _is_pl_func_attr_stmt(stmt: ast.stmt) -> bool:
@@ -256,7 +266,7 @@ def _attach_source_lines_to_error(
 
     # Use the span's filename if it differs (e.g., error in an inline function)
     target_file = source_file
-    if error.span and isinstance(error.span, dict):
+    if error.span and isinstance(error.span, dict):  # pyright: ignore[reportUnnecessaryIsInstance] -- span may be an ir.Span at runtime
         span_file = error.span.get("filename")
         if span_file and span_file != source_file:
             target_file = span_file
@@ -270,7 +280,7 @@ def _attach_source_lines_to_error(
     except (OSError, UnicodeError):
         pass
 
-    cached = linecache.getlines(target_file)
+    cached = linecache.getlines(str(target_file))
     if cached:
         error.source_lines = [line.rstrip("\r\n") for line in cached]
         return
@@ -450,7 +460,7 @@ def _normalize_attrs(attrs: Any) -> dict[str, Any] | None:
             hint='Use a dict, e.g. attrs={"split": pl.SplitMode.UP_DOWN}.',
         )
     result: dict[str, Any] = {}
-    for key, value in attrs.items():
+    for key, value in cast("dict[Any, Any]", attrs).items():
         if not isinstance(key, str):
             raise ParserSyntaxError(
                 f"`@pl.function(attrs=...)` keys must be strings, got {key!r}",
@@ -488,7 +498,7 @@ def _reject_ssa_referencing_attr(key: str, value: Any) -> None:
     the source rather than surfacing later as a structural mismatch.
     """
     if isinstance(value, (list, tuple)):
-        offenders = [v for v in value if isinstance(v, ir.Expr)]
+        offenders = [v for v in cast("Sequence[Any]", value) if isinstance(v, ir.Expr)]
     else:
         offenders = [value] if isinstance(value, ir.Expr) else []
     for expr in offenders:
@@ -672,7 +682,7 @@ def _prescan_reserve_buffers(
             buffer_name_meta[(func_def.name, buf_name)] = meta
 
 
-def _is_class_method(func: Callable) -> bool:
+def _is_class_method(func: Callable[..., Any]) -> bool:
     """Check if a function is a method inside a class (not a standalone function).
 
     Recognizes both classic methods (first parameter ``self``) and self-contained
@@ -710,7 +720,7 @@ def _is_class_method(func: Callable) -> bool:
     return False
 
 
-def _get_source_file(entity: Callable | type) -> str:
+def _get_source_file(entity: Callable[..., Any] | type) -> str:
     """Get source filename for an entity, with fallback to code object attributes.
 
     Args:
@@ -726,7 +736,7 @@ def _get_source_file(entity: Callable | type) -> str:
 
     # Fallback: extract from code object
     if callable(entity) and hasattr(entity, "__code__"):
-        return entity.__code__.co_filename
+        return cast("types.FunctionType", entity).__code__.co_filename
 
     # For classes, find a method with a code object
     if isinstance(entity, type):
@@ -779,7 +789,7 @@ def _find_entity_in_source(
     return source_lines, start_line
 
 
-def _get_source_info(entity: Callable | type, entity_type: str) -> tuple[str, list[str], int]:
+def _get_source_info(entity: Callable[..., Any] | type, entity_type: str) -> tuple[str, list[str], int]:
     """Get source file, source lines, and starting line for an entity.
 
     Tries multiple strategies:
@@ -803,7 +813,7 @@ def _get_source_info(entity: Callable | type, entity_type: str) -> tuple[str, li
     # Get a line number hint from the code object to disambiguate same-name entities
     start_line_hint: int | None = None
     if callable(entity) and hasattr(entity, "__code__"):
-        start_line_hint = entity.__code__.co_firstlineno
+        start_line_hint = cast("types.FunctionType", entity).__code__.co_firstlineno
 
     # Strategy 1: Standard inspect
     try:
@@ -955,7 +965,7 @@ def function(
 
     # Capture the caller's scope for variable resolution in type annotations
     caller_frame = sys._getframe(1)
-    closure_vars = {**caller_frame.f_globals, **caller_frame.f_locals}
+    closure_vars: dict[str, Any] = {**caller_frame.f_globals, **caller_frame.f_locals}
 
     if attrs:
         warnings.warn(
@@ -1070,7 +1080,7 @@ def function(
         return cast(ir.Function, _decorator(func))
 
 
-def inline(func: Callable) -> InlineFunction:
+def inline(func: Callable[..., Any]) -> InlineFunction:
     """Decorator that captures a function for inlining at call sites.
 
     Unlike @pl.function which parses to an ir.Function immediately,
@@ -1090,7 +1100,7 @@ def inline(func: Callable) -> InlineFunction:
         ...     return result
     """
     caller_frame = sys._getframe(1)
-    closure_vars = {**caller_frame.f_globals, **caller_frame.f_locals}
+    closure_vars: dict[str, Any] = {**caller_frame.f_globals, **caller_frame.f_locals}
 
     source_file, source_lines_raw, starting_line = _get_source_info(func, "function")
     source_code = textwrap.dedent("".join(source_lines_raw))
@@ -1116,6 +1126,38 @@ def inline(func: Callable) -> InlineFunction:
         col_offset=col_offset,
         closure_vars=closure_vars,
     )
+
+
+def _bind_jit_submit_returns(ir_func: ir.Function, arity: int | None) -> ir.Function:
+    """Publish typed JIT Submit results after the ordinary body parser resolves them."""
+    if arity is None:
+        return ir_func
+    return_types = derive_return_types_from_body(ir_func.body)
+    if arity > 1 and len(return_types) == 1 and isinstance(return_types[0], ir.TupleType):
+        return_types = list(return_types[0].types)
+    if len(return_types) == arity:
+        dims = ParameterReturnDims(ir_func)
+        return_types = [dims.return_type(typ) for typ in return_types]
+        if dims.unresolved:
+            raise ParserTypeError(
+                f"Cannot express JIT Submit results of '{ir_func.name}' in its parameter dimensions",
+                span=ir_func.span,
+                hint="Express returned tensor extents using parameter dimensions and scalar arithmetic.",
+            )
+        return ir.Function(
+            ir_func.name,
+            list(zip(ir_func.params, ir_func.param_directions, strict=True)),
+            return_types,
+            ir_func.body,
+            ir_func.span,
+            ir_func.func_type,
+            ir_func.level,
+            ir_func.role,
+            ir_func.attrs,
+            ir_func.requires_runtime_binding,
+            ir_func.ir_stage,
+        )
+    return ir_func
 
 
 @overload
@@ -1159,7 +1201,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
 
     # Capture the caller's scope for variable resolution in type annotations
     caller_frame = sys._getframe(1)
-    closure_vars = {**caller_frame.f_globals, **caller_frame.f_locals}
+    closure_vars: dict[str, Any] = {**caller_frame.f_globals, **caller_frame.f_locals}
 
     def _decorator(c: type) -> ir.Program:
         prof = get_active_profiler()
@@ -1203,8 +1245,8 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
             pending_comments = extract_line_comments(source_code)
 
             # Pass 1: Collect all @pl.function methods and create GlobalVars
-            global_vars = {}
-            func_defs = []
+            global_vars: dict[str, ir.GlobalVar] = {}
+            func_defs: list[ast.FunctionDef] = []
 
             for node in class_def.body:
                 if isinstance(node, ast.FunctionDef):
@@ -1223,8 +1265,9 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
             # Pass 2: Parse each function body with GlobalVar map for cross-function calls
             # Build a map from GlobalVar to parsed functions as we go, so later functions
             # can use return type information from earlier functions
-            functions = []
-            gvar_to_func = {}
+            functions: list[ir.Function] = []
+            gvar_to_func: dict[ir.GlobalVar, ir.Function] = {}
+            pending_placements: list[tuple[ir.Level | None, ir.GlobalVar, ir.Span]] = []
             external_functions: dict[str, ir.Function] = {}
 
             # Pre-scan: collect reserve_buffer metadata from all functions so that
@@ -1256,6 +1299,8 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                     end = max((fd.end_lineno or fd.lineno), max(pending_comments, default=fd.lineno))
                 method_boundaries[id(fd)] = (start, end)
 
+            submit_return_arities: dict[str, int] = getattr(c, JIT_SUBMIT_RETURNS_ATTR, {})
+            jit_graph_rebinds: dict[str, dict[str, str | int]] = getattr(c, JIT_GRAPH_REBINDS_ATTR, {})
             for func_def in func_defs:
                 # Extract function type, level/role, and attrs from decorator
                 func_type = _extract_function_type_from_decorator(func_def)
@@ -1325,6 +1370,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                     pending_comments=method_comments,
                     alloc_window_buffer_names=alloc_window_buffer_names,
                 )
+                parser.function.jit_graph_rebinds = jit_graph_rebinds.get(func_def.name)
 
                 try:
                     ir_func = parser.parse_function(
@@ -1354,10 +1400,11 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                         hint="Check your function definition for errors",
                     ) from e
 
+                ir_func = _bind_jit_submit_returns(ir_func, submit_return_arities.get(ir_func.name))
                 functions.append(ir_func)
+                pending_placements.extend(parser.bindings.pending_placements)
                 # Update gvar_to_func map so subsequent functions can use this function's return type
-                gvar = global_vars[ir_func.name]
-                gvar_to_func[gvar] = ir_func
+                gvar_to_func[global_vars[ir_func.name]] = ir_func
 
                 # Merge external functions discovered by the parser.
                 # The parser already validates against global_vars within each method,
@@ -1371,6 +1418,9 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
                         )
                     external_functions[ext_name] = ext_func
 
+            for caller_level, target, span in pending_placements:
+                validate_placement_callee(caller_level, gvar_to_func[target], span)
+
             # Combine internal and external functions
             all_functions = functions + list(external_functions.values())
 
@@ -1378,9 +1428,7 @@ def program(cls: type | None = None, *, strict_ssa: bool = False) -> ir.Program 
             # class's indentation as a character count; Span columns are
             # 1-indexed, so a class at the left margin starts at column 1.
             program_span = ir.Span(source_file, starting_line, col_offset + 1)
-            prog = ir.Program(all_functions, c.__name__, program_span)
-
-            return prog
+            return ir.Program(all_functions, c.__name__, program_span)
 
         except ParserError as e:
             # Attach source lines if not already present

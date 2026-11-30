@@ -2,6 +2,30 @@
 
 The PTO Codegen (`PTOCodegen`) generates MLIR code in PTO-ISA dialect from PyPTO IR. It transforms high-level PyPTO programs into low-level PTO instructions suitable for accelerator execution.
 
+PyPTO requires PTOAS v0.79 or newer. Tile and Buffer codegen emit `#pto<div_precision diff_compensation>` for `div(high_precision=True)`; the Python API and `log`/`recip` attributes are unchanged. Runtime `ec5dd4f` pins PTO-ISA `45435c06` in `runtime/pto_isa.pin`, providing `pto::GatherSync::Async` for the A2/A3 row gathers emitted by PTOAS v0.74.
+
+PyPTO emits `index` for element offsets in pointer arithmetic, scalar memory
+accesses and VMI loads and stores. In `pto.vmi.vload` and `pto.vmi.vstore`,
+the offset type follows the UB pointer type. A masked store also prints the
+predicate type after `index`. Group and block strides have implicit types
+(`index` and `i16`, respectively).
+
+`tile.slice` emits both offsets and valid extents as `index` operands of
+`pto.subview`, including when the slice uses an integer scalar parameter.
+
+[LegalizeMxScaleTensorViews](../passes/18-block_mx_scale_tensor_views.md) preserves logical rank-2 MX shapes, strides, and offsets. PTOAS constructs packed descriptors from `mx_a_zz` / `mx_b_nn`; do not relabel these views as ND.
+
+A2/A3 remainder scratch must match the input dtype and be disjoint from its sources. Physical and valid extents must satisfy:
+
+| Operation | Minimum rows | Minimum columns |
+| --------- | ------------ | --------------- |
+| TREM | 2 (PTOAS requirement) | `k*S + 8*ceil(S/256) + 8`, `k` = 3 for INT32, else 1 |
+| TREMS | 1 | `k*S + 8*ceil(S/256) + 8`, `k` = 2 for INT32, else 1 |
+
+`S` is the source row stride rounded to 8 elements. FP32 high-precision TREM requires the larger of that column count and `192*C + 8*ceil(C/4) + 8 + (64 if C == 1 else 0) + 640*min(C, 8)`, where `C = max(valid_cols // 64, 1)`. Use the physical width when the valid column count is dynamic.
+
+The ISA keeps INT32 intermediates in the scratch and never writes the sources.
+
 ## Design Principle: Strict 1-to-1 Mapping
 
 Codegen must be a **strict 1-to-1 translation** from IR to generated code. Each IR node maps directly to its corresponding output construct — no optimization, analysis, or indirection transformation should occur in the codegen layer.
@@ -14,25 +38,39 @@ Codegen must be a **strict 1-to-1 translation** from IR to generated code. Each 
 
 **Why:** Codegen that embeds analysis becomes fragile — it duplicates logic that passes already handle, and it's harder to test in isolation. Keeping codegen a straightforward translation ensures it stays predictable and maintainable.
 
-**When analysis is found in codegen:** File a tracking issue and refactor it into a dedicated pass when bandwidth allows. [#814](https://github.com/hw-native-sys/pypto/issues/814) was an example: return-to-parameter tracing in orchestration codegen has been refactored into the [`NormalizeReturnOrder`](../passes/28-normalize_return_order.md) pass.
+**When analysis is found in codegen:** File a tracking issue and refactor it into a dedicated pass when bandwidth allows. [#814](https://github.com/hw-native-sys/pypto/issues/814) was an example: return-to-parameter tracing in orchestration codegen has been refactored into the [`NormalizeReturnOrder`](../passes/30-normalize_return_order.md) pass.
 
 ## Overview
 
 ### Key Features
 
-- **Automatic MLIR Generation**: Converts PyPTO IR to PTO-ISA MLIR dialect
-- **Structured Code Generation**: Outputs constants, tensor views, allocations in order
 - **Implicit Lowering**: Automatically generates `pto.partition_view` from `tile.load`/`tile.store`
 - **MemRef-based Allocation**: Maps IR MemRef objects to `pto.alloc_tile` operations
 - **Type-aware Conversion**: Derives tile_buf/tensor_view types from TileType metadata
-- **PTOAS Type Annotations**: Emits typed `ins`/`outs` clauses for all operations
+
+### Synchronization selection
+
+An outlined mixed A5 kernel can set `ptoas_buffer_id_sync=True` in both
+`aic_initialize_pipe` and `aiv_initialize_pipe`. The setting applies to the
+entire mixed module and selects PTOAS's `--enable-bufid_sync` flag. The emitted
+PTO records the selection for artifact rebuilds. Setting
+`ptoas_plan_memory=True` on both initializers also delegates that module's
+on-chip memory planning to PTOAS at `--pto-level=level2`.
 
 ### Generation Order
+
+Floating-point constants use decimal scientific notation for finite values and
+target-width hexadecimal bit patterns for NaN and infinity. For example,
+`pl.const(math.nan, pl.FP32)` emits `arith.constant 0x7FC00000 : f32`;
+`math.inf` and `-math.inf` emit `0x7F800000` and `0xFF800000`. Non-finite
+constants support FP32, FP16, and BF16. Narrowing preserves the sign and high
+NaN payload bits, retaining a nonzero payload if all payload bits would be lost.
+Other dtypes receive a diagnostic rather than an invalid floating-point literal.
 
 The codegen generates MLIR in the following fixed order:
 
 1. **Constants**: `arith.constant` for index and float values
-2. **Tensor Views**: `pto.make_tensor_view` for all tensor parameters
+2. **Tensor Views**: `pto.make_tensor_view` for referenced GM tensor parameters that need views
 3. **Allocations**: `pto.alloc_tile` for all tile buffers (based on MemRef)
 4. **Operations**: Function body with load, compute, store operations
 
@@ -41,14 +79,54 @@ constants block is finalized, so a constant that appears only inside a shape or
 stride expression — e.g. the `2` in a composite parameter dim `M * 2` — is still
 declared in the constants block before its use.
 
+Shape expressions may retain `tensor.dim(x, axis)`. Codegen emits the selected
+declared extent as an INDEX operand, including constant, symbolic and composite
+extents; it does not require an existing tensor view for `x` or a prior IR fold.
+Only scalar symbols in that extent become dynamic-dimension ABI arguments, not
+the tensor operand itself. Printed type annotations preserve these reads when
+parsed again, without evaluating parameter references as Python values. Shape-only
+assignment annotations replace an inferred shape only when direct dimension-read temporaries
+prove structural equivalence; otherwise the inferred runtime shape is retained.
+Constant extents are emitted directly as INDEX, including unsigned constants.
+
+### Dynamic shape arguments across outlined boundaries
+
+An outlined scope captures scalar symbols needed by its tensor parameter types,
+even when the kernel body never reads them directly. A bare axis such as `[B, 16]`
+binds `B` through its tensor descriptor. Supported invertible axes such as
+`[B * 2, 16]` also retain descriptor extraction, so the caller need not have a
+separate scalar binding for `B`. A composite axis such as
+`[(B + 15) // 16 * 16 + T * 4, 16]` does not bind either symbol: the outliner
+conservatively adds explicit `B` and `T` parameters and passes their caller values.
+These symbols must have caller-side runtime bindings: scalar parameters, body
+value definitions, or bare dimensions of tensor parameters. A symbol appearing
+only inside a non-invertible type expression is rejected during outlining,
+before it can become an undeclared orchestration argument.
+It keeps the expression intact; it does not replace it with a new `ROWS` symbol.
+
+IR scalar parameters precede annotations that reference them. Runtime dispatch
+and the native kernel signature instead use tensor pointers first, then explicit
+scalar payloads, then any remaining descriptor-derived dimensions. PTO codegen
+and the wrapper share `collect_tensor_shape_dyn_vars` for this last group. An
+explicit scalar wins over descriptor extraction, deduplicated by Var identity,
+so a symbol used by both a shape and the body is forwarded exactly once.
+
+For authored kernels, descriptor extraction still supports bare dimensions and
+single-symbol addition, subtraction, and nonzero constant multiplication.
+Floor division has no general inverse: `B // 5 == 2` does not prove `B == 10`.
+Pass such symbols explicitly or expose them through another supported dimension;
+otherwise wrapper generation reports an error. Existing runtime descriptors and
+scalar packing are unchanged.
+
 ## Architecture
 
 ### Explicit Buffer input
 
 `GenerateBufferFunction` validates explicitly constructed Buffer IR before
 emission. Its GM path supports static, packed ND rank-2 FP16/BF16/FP32/INT32/INT8 Tensor parameters
-and normalized Tensor parameter returns. It shares the existing GM tensor-view
-prologue and native tensors-first/scalars-last ABI. Tensor returns remain in IR
+and normalized Tensor parameter returns. Tile and Buffer entry preparation maps declared
+parameters to native argument slots in stable tensors-first order and selects
+the GM views needed by the body. An unused tensor keeps its argument slot. Tensor returns remain in IR
 for orchestration aliasing; they do not create native return values.
 
 `buffer.load` and `buffer.store` each render an explicit window as
@@ -59,14 +137,16 @@ from a `buffer.alloc` in the same scope; an address is emitted exactly when its
 operand is present, independently of the legacy emission flag. GM transfers
 never create a buffer, infer valid-state updates, or reconstruct a logical Tile.
 
-With `enable_buffer_ir=True`, the pipeline runs `LowerTileToBuffer` before
-entering this direct path. The default pipeline remains Functional during migration. See [Buffer contracts](../ir/02-types.md#buffer-operator-contracts)
+With the default `enable_buffer_ir=True`, the pipeline runs `LowerTileToBuffer`
+for selected whole kernels before entering this direct path. Unsupported kernels
+retain Functional Tile IR; `False` keeps all kernels on that path. See [Buffer contracts](../ir/02-types.md#buffer-operator-contracts)
 for descriptor, direction, dynamic-window, and ABI limits. Native compilation
 tests establish syntax and operand dataflow; numerical execution is a separate
 integration requirement.
 
-Static storage aliases arrive as explicit `buffer.subview` and `buffer.reshape`
-operations. Codegen maps them to `pto.subview` and `pto.treshape`, preserving the
+Storage aliases arrive as explicit `buffer.subview` and `buffer.reshape`
+operations; a subview with a valid tuple renders a `valid [..]` clause whose
+constant or SSA operands type each native result dimension. Codegen maps them to `pto.subview` and `pto.treshape`, preserving the
 source handle and result descriptor without allocating, copying, or inferring
 storage windows. Descriptor bounds and alias legality are verified before emission.
 
@@ -78,6 +158,10 @@ the legacy path. `buffer.matmul` and `buffer.matmul_acc` render as
 destination as the first input, as PTOAS requires. `buffer.extract` renders as
 `pto.textract` with `index` offsets, and a Mat to Left/Right `buffer.copy` as
 `pto.tmov`.
+
+### Shared native emission
+
+Tile and Buffer share [native metadata and formatting](../passes/58-lower_tile_to_buffer.md#shared-native-emission).
 
 ### Class Structure
 
@@ -147,7 +231,7 @@ class MyKernel:
 output_dir = compile(
     MyKernel,
     strategy=OptimizationStrategy.Default,
-    backend_type=BackendType.Ascend910B,
+    backend_type=BackendType.Ascend910,
 )
 ```
 
@@ -174,7 +258,10 @@ print(pto_code)
 | `tile.load(tensor, [row, col], [h, w])` | `pto.partition_view` + `pto.tload` |
 | `tile.store(tile, [row, col], tensor)` | `pto.partition_view` + `pto.tstore` |
 | `tile.slice(tile, [h, w], [row, col][, valid_shape=...])` | `pto.subview` (zero-copy view; `valid [...]` clause emitted only when `valid_shape` is supplied) |
-| `tile.assemble(target, source, [row, col])` | (optional) `pto.tmov target -> dst` + `pto.subview dst[row, col] sizes [src.rows, src.cols]` + `pto.tmov src -> dst_view` |
+| `tile.assemble(target, source, [row, col])` | (optional) `pto.tmov target -> dst`, then `pto.tinsert` for supported ND Vec copies / A5 BF16 NZ Vec-to-Mat inserts / FIXPIPE writebacks; otherwise `pto.subview` + `pto.tmov` |
+| `tile.tpush_to_aiv(acc, split=1, dst=dst, offset=[row, col], st_phase=...)` | A5 direct split-M FIXPIPE: `pto.tinsert`, or `pto.tmov` with `stPhase=final` for a complete final writeback |
+| `tile.tpush_to_aiv(acc, split=0, dst=bf16_dst, aiv_subblockid=lane)` | A5 direct FP32 Acc → BF16 Vec `pto.tmov` with `single_mode_vec0` or `single_mode_vec1` |
+| `tile.mark_remote_written(tile)` | No instruction; records peer-initialized UB for register analysis |
 | `tile.set_validshape(tile, vr, vc)` | `pto.set_validshape`; a view operand is rejected (see below) |
 | `tile.mul(lhs, rhs)` | `pto.tmul` |
 | `tile.addc(src0, src1, carry)` | `pto.taddc` (`src0 + src1 + carry`) |
@@ -187,14 +274,10 @@ print(pto_code)
 | `tile.xor(lhs, rhs, tmp)` / `tile.xors(lhs, scalar, tmp)` | `pto.txor` / `pto.txors`; scalar is same-width signless `iN` |
 | `tile.fillpad_expand(src, shape)` | `pto.tfillpad_expand ins(%src) outs(%dst)` (the `shape` tuple is type-deduction only; the larger `dst` and its pad come from the result type) |
 
-**`tile.slice` / `tile.assemble` lowering details.**  Both ops are lowered
-through `pto.subview`, which is a pure view alias of the source tile (no
-data movement, no extra `pto.alloc_tile`).  `pto.subview` requires the
-result `tile_buf` to share `dtype`, `memory_space`, `blayout`, `slayout`,
-`fractal`, `pad`, and `compact` with the source — `DeduceTileSliceType` propagates
-those five `TileView` fields from the source so the produced `TileType`
-satisfies the constraints by construction.  Backend codegen also runs a
-`CheckSubviewTileCompat` guard at lowering time:
+**`tile.slice` / `tile.assemble` lowering details.** `tile.slice` and fallback `tile.assemble` use `pto.subview`, a pure source alias with no data movement or extra `pto.alloc_tile`.
+The result `tile_buf` must share the source's `dtype`, `memory_space`, `blayout`, `slayout`, `fractal`, `pad`, and `compact`.
+`DeduceTileSliceType` propagates the five `TileView` fields to satisfy these constraints by construction.
+Backend codegen also runs a `CheckSubviewTileCompat` guard at lowering time:
 
 - Source and result must both carry an explicit `TileView`.
 - `dtype`, `blayout`, `slayout`, `fractal`, `pad`, and `compact` must match exactly.
@@ -204,9 +287,38 @@ satisfies the constraints by construction.  Backend codegen also runs a
 
 For `tile.assemble`, the leading `pto.tmov target → dst` is only emitted
 when buffer reuse did not collapse `target` and the destination buffer; in
-that case it preserves any data outside the insertion window.  The
-trailing `pto.tmov src → dst_view` is the actual data write into the
-sub-window carved out by `pto.subview`.
+that case it preserves any data outside the insertion window. ND (`row_major`,
+`none_box`) Vec-to-Vec copies of FP32, FP16, and BF16 use
+`pto.tinsert` with the original destination and explicit offsets. This preserves
+the destination row pitch and copies only the source's valid region, leaving
+the rest of the target intact. A `subview + tmov` is insufficient for column
+insertion on A2/A3: PTOAS resolves the view to its parent's physical dimensions,
+then rejects the unequal source/destination shapes (#2717). Other copies retain
+the `pto.subview + pto.tmov` path. A2/A3 PTOAS rejects INT16/INT32 TINSERT,
+and the pinned ISA rejects INT8/UINT8 TINSERT with dynamic valid columns;
+existing whole-tile integer TMOV copies are preserved.
+On A2/A3, the insertion column offset must be 32-byte aligned (8 FP32 or
+16 FP16/BF16 elements). Codegen diagnoses a constant offset violating this
+restriction; callers must preserve it for dynamic offsets too.
+
+A5 BF16 Vec-to-Mat insertion with matching non-compact NZ layouts
+(`col_major`, `row_major`, fractal 512, no padding) also uses `pto.tinsert`
+on MTE3. It keeps the parent Mat tile's physical pitch, allowing successive
+16-row chunks to fill a 128-row target at row offsets 0, 16, ..., 112.
+The result must reuse the Mat target; a separate result is rejected because
+preserving the other target elements would require an unsupported Mat-to-Mat
+copy. The source valid column count and column offset must be compile-time
+multiples of 16: the NZ transfer copies whole 32-byte BF16 column blocks.
+The same alignment requirement applies to every `set_validshape` update of
+the source handle, including updates through aliases. This conservative check
+covers the whole function, including later updates and loop backedges; a
+dynamic or unaligned update is rejected even if a later update restores alignment.
+Use an explicit `FunctionType.AIV` function. Generic InCore expansion rejects
+this transfer because it cannot keep both handles on the vector core; an
+explicit AIC function is rejected by codegen as well.
+This path does not enable ND-to-NZ conversion, other dtypes, or A2/A3
+Vec-to-Mat insertion. Shared L1 lifetime and synchronization with a Cube
+consumer remain the mixed kernel's responsibility.
 
 **FIXPIPE epilogue on the Acc writeback.**  A *converting* `Acc → Mat` assemble
 and every `Acc → GM` store are the cube's fix-pipe draining L0C, which can
@@ -221,7 +333,7 @@ in `tests/st/runtime/ops/test_fixpipe_epilogue.py` measures it on a2a3.
 The scale also *selects* the lowering — an `INT32` accumulator reaches an `FP16`
 Mat tile only because it carries one (`DEQF16`) — so one predicate,
 `ir::CubeMatWritebackUsesFixpipe`, decides it for the emitter and
-`FixpipeEpilogueValid` alike; a same-dtype assemble converts nothing, stays a
+`FixpipeEpilogueValid` alike; a same-dtype Acc-to-Mat assemble converts nothing, stays a
 plain `pto.tmov`, and carries no epilogue. `pto.tinsert` and `pto.tstore` spell
 the packed scale operand differently, neither form guessable from the other —
 both pinned with their provenance at the emission sites. See
@@ -235,17 +347,11 @@ allow the validated `INT32 Acc → FP16 Mat` (`DEQF16`) form. Other scaled
 Acc-to-Mat dtype pairs remain rejected by `FixpipeEpilogueValid`; the wider
 per-backend tables continue to govern Acc-to-GM stores independently.
 
-**`tile.set_validshape` lowering details.**  `pto.set_validshape` mutates the
-operand's `valid_row` / `valid_col` operands, so the operand must be a handle
-that has them: an alloc, an `scf.if` result, a cross-core pop slot.  A **view** —
-the `pto.subview` a `tile.slice` lowers to, or a `pto.treshape` — carries its
-valid extent in its own type instead, so ptoas rejects the op against one; PyPTO
-therefore rejects it first, with a message pointing at the slice.  View-ness is
-tracked at those emission sites rather than inferred from the rendered dims: a
-slice given a runtime `valid_shape` renders `v_row=?, v_col=?` exactly as an
-alloc-backed handle does.  To narrow a view, pass `valid_shape=` to the slice
-(it lands in `pto.subview`'s `valid [...]` clause and accepts runtime extents),
-or call `set_validshape` on the source tile before taking the view.
+**`tile.set_validshape` lowering.** PyPTO restricts user-facing validity mutation to supported mutable handles. Arbitrary slice/reshape views remain rejected, including runtime-valid slices; view identity is tracked independently of the rendered dimensions. Use `valid_shape=` on a slice or narrow its source first. Compiler-created dynamic descriptors can be initialized separately. Non-FP4 statically empty slices bind an address-only, full-window subview and initialize a dynamic reshape with the actual empty extent; this avoids static zero masks without allocating or copying payload data. Packed FP4 uses initialized addressed descriptors under the [FP4 slice restrictions](../fp4.md).
+
+**Empty valid regions.** Either valid dimension being zero denotes an empty region, regardless of physical allocation size. Empty/runtime-valid reshape and reinterpret descriptors use dynamic valid dimensions initialized by `pto.set_validshape` after `pto.treshape`; static positive dimensions retain their static encoding. Ordinary Tile/Buffer transfers skip static empty windows and guard runtime windows, preserving output identity and untouched destination data. Final-phase stores remain unconditional to clear the paired producer's unit flag; guard producer and store together in source when skipping a phased operation, subject to existing backend restrictions.
+
+PTOAS supports locally allocated, TPOP-derived, and contiguous subview-derived descriptors ([#1724](https://github.com/hw-native-sys/PTOAS/issues/1724), [#1706](https://github.com/hw-native-sys/PTOAS/issues/1706)). Codegen checks SSA ancestry while preserving slice offsets and distinct alias identities; inferred runtime slice validity is passed explicitly. Every slice ancestor must be contiguous; a full-width child cannot hide a strided parent. Strided windows and unknown/control-flow roots require materialization before descriptor initialization. `SplitVectorKernel` retains empty replay reshape/reinterpret/transpose aliases and TPOP/TPUSH/TFREE handshakes. Replacing these FIFO aliases with `tile.create` would allocate a full payload buffer.
 
 ### Cross-Core Operations → PTO Instructions
 
@@ -257,12 +363,28 @@ or call `set_validshape` on the source tile before taking the view.
 | `tile.tpop_from_aiv(split=N[, id=I])` | `%buf = pto.tpop_from_aiv {[id = I, ]split = N} -> type` | Pop from Vector pipe |
 | `system.tfree_to_aic(tile_from_tpop[, id=I])` | `pto.tfree_from_aic {[id = I, ]split = N}` | Release a consumer slot back to Cube |
 | `system.tfree_to_aiv(tile_from_tpop[, id=I])` | `pto.tfree_from_aiv {[id = I, ]split = N}` | Release a consumer slot back to Vector |
-| `system.aic_initialize_pipe(...)` | `pto.aic_initialize_pipe {[id = I, ]dir_mask = D, slot_size = S[, slot_num = N][, local_slot_num = L]} (c2v_consumer_buf = %ssa : i32, v2c_consumer_buf = %ssa : i32)` | Cube pipe init (`slot_num`/`local_slot_num` emitted only when set; otherwise PTOAS uses its defaults) |
-| `system.aiv_initialize_pipe(...)` | `pto.aiv_initialize_pipe {[id = I, ]dir_mask = D, slot_size = S[, slot_num = N][, local_slot_num = L]} (c2v_consumer_buf = %ssa : i32, v2c_consumer_buf = %ssa : i32)` | Vector pipe init (`slot_num`/`local_slot_num` emitted only when set; otherwise PTOAS uses its defaults) |
+| `system.aic_initialize_pipe(...)` | `pto.aic_initialize_pipe {[id = I, ]dir_mask = D, slot_size = S[, slot_num = N][, local_slot_num = L][, nosplit = true, acc_push_epilogue = E]} (c2v_consumer_buf = %ssa : i32, v2c_consumer_buf = %ssa : i32)` | Cube pipe init (`slot_num`/`local_slot_num` emitted only when set; otherwise PTOAS uses its defaults) |
+| `system.aiv_initialize_pipe(...)` | `pto.aiv_initialize_pipe {[id = I, ]dir_mask = D, slot_size = S[, slot_num = N][, local_slot_num = L][, nosplit = true, acc_push_epilogue = E]} (c2v_consumer_buf = %ssa : i32, v2c_consumer_buf = %ssa : i32)` | Vector pipe init (`slot_num`/`local_slot_num` emitted only when set; otherwise PTOAS uses its defaults) |
 | `system.reserve_buffer(...)` | `%name = pto.reserve_buffer {name = "N", size = S, location = #pto.address_space<loc>, auto = false, base = B} -> i32` | Reserve buffer (`auto = true`, `base` omitted under `memory_planner=PTOAS`) |
 | `system.import_peer_buffer(...)` | `%name = pto.import_reserved_buffer {name = "N", peer_func = @F} -> i32` | Import peer buffer |
 | `system.syncall(core_type=C)` | `pto.syncall() mode = #pto.sync_all_mode<hard>, core_type = #pto.sync_core_type<C>` | Cross-core all-participant barrier (hard/FFTS form) |
 | `system.syncall(mode="soft", core_type=C, gm_workspace=ws, used_cores=N)` | `pto.syncall(%gm_ptr[, %used] : !pto.ptr<i32>[, i32]) mode = #pto.sync_all_mode<soft>, core_type = #pto.sync_core_type<C>` | Current PTO-ISA soft/GM-polling barrier (partial occupancy; at least 64-byte GM workspace; explicit `N=0` derives the count from device launch registers and omits `%used`) |
+
+With explicit `c2v_dtype` on an A5 C2V-only initializer, codegen additionally
+emits `nosplit = true` and `acc_push_epilogue`. For `c2v_dtype=pl.BF16,
+pre_relu=True`, the extra attribute is:
+
+```text
+acc_push_epilogue = #pto.acc_push_epilogue<layout = nz2nd, quant = f32_bf16, relu = normal_relu>
+```
+
+PTOAS lowers this to `FixpipeParams<NZ2ND, F322BF16, NormalRelu>` on `TPUSH`;
+`TPOP` receives a BF16 Vec tile. FP16 selects `f32_f16`, FP32 selects
+`no_convert`, and `pre_relu=False` selects `no_relu`. Both initializers carry
+the same contract. Unsupported targets/directions, non-FP32 Acc producers and
+mismatched pop dtypes are rejected; PTOAS checks peer and split compatibility.
+The reserved buffer and FIFO slot sizes must describe the transmitted dtype,
+not the FP32 accumulator. The accumulator itself remains FP32 for other users.
 
 **Notes:**
 
@@ -283,8 +405,8 @@ or call `set_validshape` on the source tile before taking the view.
 
   `eL` is lane `L`'s **runtime** valid extent on the split axis — the ISA reads it off the popped
   tile (`popVecTileFromGMFiFo`), so the even codes require `e0 == e1` and the odd ones
-  `e0 == e1 + 1`. [LowerAutoVectorSplit](../passes/23-lower_auto_vector_split.md) materializes those
-  extents and [ExpandMixedKernel](../passes/24-expand_mixed_kernel.md) picks the matching code.
+  `e0 == e1 + 1`. [LowerAutoVectorSplit](../passes/25-lower_auto_vector_split.md) materializes those
+  extents and [ExpandMixedKernel](../passes/26-expand_mixed_kernel.md) picks the matching code.
 - The Cube-to-Vector FIFO carries a compacted rectangle: the producer stores its `valid_row` x
   `valid_col` block at a `valid_col` row pitch, and each consumer lane reads its band back with the
   same pitch (`gmStrideR = valid_col`, doubled for the left-right codes). A partial valid shape on
@@ -292,11 +414,11 @@ or call `set_validshape` on the source tile before taking the view.
   the *valid* region, since the ISA's matching assertion is compiled out in release builds. So a
   partial Acc-to-Vec transfer uses the full physical box for TPOP and for the TPUSH **columns**,
   whether the transfer is no-split or split, and restores the logical valid shape immediately on each
-  side of the transport — on the consumer side through a metadata-only `pto.treshape` (a frontend
-  tpop result is not a locally bound PTOAS tile, so `pto.set_validshape` cannot restore it in place).
+  side of the transport — on the consumer side through a metadata-only `pto.treshape` that
+  encodes the static logical extents without changing the transport descriptor.
   The split-axis extent is one exception: it stays per-lane on the TPOP operands, because that is
   what tells the ISA where lane 1's band begins — which is also why a per-lane extent the compiler
-  could not verify must never get there. A `pl.split` or `pl.split_aiv` boundary whose split-axis extent is a
+  could not verify must never get there. An explicit `pl.split_aiv` boundary whose split-axis extent is a
   runtime value keeps the FULL box on the popped tile (`split_axis::WithFullSplitAxisValid`) so the
   even code's band lands on the box half, and carries the lane's own extent on the consumers
   instead.
@@ -316,12 +438,17 @@ or call `set_validshape` on the source tile before taking the view.
   deferred one — so the box rows were never needed, and widening them skews the compact L0C read
   exactly as above (1792 of 2048 valid elements wrong for a 64-row box valid to 16 across
   `pl.split(UP_DOWN)`). A non-compact tile reads L0C at `Rows` whatever its `validRow`, so its split
-  transport keeps the full box. Where the push splits the rows between the lanes in hardware
-  (`BackendHandler::SplitsCubeToVectorTransportInHardware`, A5's dual-mode TMOV), the transported
-  rows *are* the lane partition, so a split push keeps the box and a compact tile whose two pitches
-  differ is **rejected** there. A *runtime* row extent is transported the same way: both the
-  `pl.split` and the `pl.split_aiv` forms then pop the full box (see the popped-tile rule above);
-  lane 1 loads its whole half, and the rows past the valid extent are stale but never treated as data.
+  transport keeps the full box. With a runtime extent, the A2/A3 consumer may pop the full box
+  and apply the valid extent after the pop.
+- On A5, a hand-written `split=1` C2V push of a compact FP32 Acc tail uses its valid rows when the
+  columns are full and the pipe has no dtype conversion or explicit lane stride. The consumer
+  reserves half the physical rows and uses the first `validRow // 2` rows in each slot. The
+  valid row count must be positive and even, including at runtime. A runtime tail whose box and
+  compact pitches always match keeps its box partition, which also supports odd row counts.
+  The lane stride recorded by
+  generated shard and standalone split passes preserves the physical partition chosen by their
+  lowering. For a physical partition, incompatible compact and box pitches still produce a
+  compile-time diagnostic.
 - When a tpop result `TileView.valid_shape` differs from the physical tile shape, PTO codegen emits PTOAS frontend operands as `%buf = pto.tpop_from_*(%valid_row, %valid_col) {[id = I, ]split = N} -> !pto.tile_buf<..., v_row=?, v_col=?, ...>`. This covers dynamic expressions and static non-full shapes such as `[0, 0]`; the operands carry the logical extents used by compute and store. The full-box Cube-to-Vector transport above overrides this for a statically-shaped, non-empty partial pop, because `pto.treshape` carries no valid-row/valid-col operands and so can only restore *static* logical extents.
 - For split consumers of a hand-written pop, `SplitVectorKernel` localizes those dynamic tpop
   valid-shape operands per subblock (for example global `[8, 16]` becomes
@@ -352,7 +479,8 @@ or call `set_validshape` on the source tile before taking the view.
 
 ### Tensor View Generation
 
-For each `TensorType` parameter, the codegen generates:
+Tile and Buffer codegen prepare entry views for referenced GM tensors, excluding raw workspace pointers.
+The emitter materializes `pto.make_tensor_view` operands from the prepared shape, strides, and layout:
 
 ```mlir
 %0 = pto.make_tensor_view %arg0,
@@ -365,7 +493,7 @@ For each `TensorType` parameter, the codegen generates:
 **Key aspects**:
 
 - Shape from `TensorType.shape_`
-- Strides computed as row-major: `[dim1, 1]` for 2D tensors
+- Explicit strides take precedence. A packed 2D ND view uses `[dim1, 1]`.
 - Constants (`%c32_index`, `%c1_index`) auto-generated, including any that appear only inside a composite shape/stride expression
 - Composite dims lower to arithmetic, e.g. `M * 2` → `arith.muli %M, %c2_index`
 - Tensor view type uses `?` for each dimension (e.g., `?x?xf32` for 2D)
@@ -373,13 +501,12 @@ For each `TensorType` parameter, the codegen generates:
 #### Layout Handling for 2D Tensors
 
 The `layout` attribute on `make_tensor_view` tells PTOAS the memory layout
-convention. The codegen determines shape, strides, and layout based on the
-tensor's IR type and shape:
+convention. View preparation uses the tensor's IR type and shape:
 
 | Case | Shape emitted | Strides emitted | Layout | Notes |
 | ---- | ------------- | --------------- | ------ | ----- |
 | ND `[R, C]` | `[R, C]` | `[C, 1]` | `nd` | Standard row-major |
-| DN `[R, C]` (both > 1) | `[C, R]` | `[1, C]` | `dn` | Shape swapped for PTOAS column-major convention |
+| DN `[R, C]` (both > 1) | `[R, C]` | `[1, R]` | `dn` | Packed column-major |
 | Column vector `[M, 1]` | `[M, 1]` | `[1, M]` | `dn` | Auto-detected, no DN annotation needed |
 
 **Column vector auto-DN**: Any 2D tensor whose last dimension is a compile-time
@@ -442,7 +569,7 @@ three modes, so must-alias buffers survive. In `PTOAS` mode, ptoas `PlanMemory`
 (which `level2` requires, rejecting any `addr` operand) performs lifetime reuse
 and address assignment.
 
-> **Caveat:** `PTOAS` mode skips the Ascend910B `load + tpop_from_aic` in-place
+> **Caveat:** `PTOAS` mode skips the Ascend910 `load + tpop_from_aic` in-place
 > hazard guard (part of `MemoryReuse`) and reserve-buffer base resolution
 > (`AllocateMemoryAddr`); those are deferred to ptoas. `compile()` emits a
 > warning — verify affected kernels on-device.
@@ -458,126 +585,86 @@ the function head and one slot selection per use:
 %l0c_mb = pto.alloc_multi_tile valid_row = %c64_index valid_col = %c64_index
         : !pto.multi_tile_buf<!pto.tile_buf<loc=vec, dtype=f32, rows=64, cols=64, ...>, count=2>
 scf.for %i = %c0_index to %c4_index step %c1_index {
-  %0 = arith.remsi %i, %c2_index : index
-  %t = pto.multi_tile_get %l0c_mb[%0]
+  %slot = arith.remsi %i, %c2_index : index
+  %t = pto.multi_tile_get %l0c_mb[%slot]
      : !pto.multi_tile_buf<..., count=2> -> !pto.tile_buf<loc=vec, ...>
   ...
 }
 ```
+
+Signed integer and `INDEX` slots use [corrected floor remainders](../passes/32-lower_pipeline_to_slots.md#generated-pto-ir), preserving Python's `%` semantics. The correction is skipped — as it is above — when the dividend is provably non-negative and the divisor a positive constant, because `arith.remsi` already agrees with floor-modulo there.
 
 Two properties matter:
 
 - **No `addr`.** ptoas `PlanMemory` places the region and is forbidden to merge
   its slots, which is what carries the author's separation into `level2`.
 - **The operand is the slot index, not the byte offset** `InitMemRef` derived from
-  it. ptoas matches the index's affine form (`i % 2`) to decide which accesses can
-  share a slot, and that is what earns the rotation per-slot (dynamic) event ids —
+  it. The corrected remainder feeds `multi_tile_get` directly; it is never scaled
+  by the slot's byte size. ptoas recognizes the index (`i % 2`) to decide which
+  accesses can share a slot, and that earns the rotation per-slot (dynamic) event ids —
   iteration *i*'s load overlapping iteration *i-1*'s compute.
 
-`PlanMultiBufferRegions` decides eligibility before the body walk; a shape ptoas
+Under the PTOAS planner, `PlanMultiBufferRegions` decides eligibility before the body walk; a shape ptoas
 cannot describe (slots holding differently shaped tiles, slots declaring
-different valid shapes, two slots live at once inside a loop, a space other than
+different valid shapes, a loop-carried slot prefetch, a space other than
 Vec / Mat / Acc, a runtime valid shape, a slot carried out of an `if` or loop as
 a phi, a count outside ptoas's `[2, 16]`) is a `ValueError` naming the shape,
 because falling back to per-slot `alloc_tile` would let ptoas plan the slots on
 top of each other.
 
-**One slot per iteration.** The co-live rejection is not a shape ptoas fails to
-*type* — it is one it fails to *synchronize*. Two forms of it have gone wrong:
+**Two slots in one iteration.** Synchronization depends on when each slot is
+written and read.
 
 | Form | ptoas behaviour | Upstream |
 | ---- | --------------- | -------- |
 | Two slots filled and read in the same iteration | ≤ 0.55 guards only the first `multi_tile_get`; the second load races the next iteration's write (measured wrong on device with 0.54). 0.56+ guards the body with one static event for the whole region — correct, but none of the per-slot overlap the region form exists for | [PTOAS#1118](https://github.com/hw-native-sys/PTOAS/issues/1118), fixed in 0.56 |
 | Prefetch: slot 0 filled before the loop, then each iteration fills slot `(i+1) % 2` while reading slot `i % 2` | ≤ 0.62 primes and drains both slots' events as for a one-slot rotation, off by one here: wrong data for an even trip count, a device hang for an odd one. 0.63 primes only the slot the loop writes first; 0.64 and 0.65 prime both again | [PTOAS#1519](https://github.com/hw-native-sys/PTOAS/issues/1519), fixed in 0.63, regressed in 0.64 |
 
-`CoLiveSlotCollector` counts slot selections per loop body, so it cannot tell the
-two forms apart, and the second bug is back after its fix. Measured on device, the
-prefetch form runs correctly under 0.63, but under 0.64 and 0.65 it returns a later
-block's data for an even trip count and hangs for an odd one; the same-iteration
-form runs correctly under 0.65. Codegen therefore refuses both and points at the
-PyPTO planner, whose baked-address `alloc_tile` path runs the same-iteration form
-correctly on device.
-Straight-line code is unaffected — with no loop there is no cross-iteration reuse
-to guard. Lifting the restriction is one condition in `PlanMultiBufferRegions`;
-it needs a pinned ptoas that runs the prefetch form correctly on device.
+In a non-nested counted loop, the PTOAS planner accepts the rotating slot indices
+`i % 2` and `(i + 1) % 2`. The first index may simplify to `i` when the loop bounds
+prove `0 <= i < 2`. Each slot must receive one unconditional full-tile load or fresh
+matmul result, and both results must be consumed in that iteration. Using fixed indices
+`0` and `1` for the same two writes in the loop triggers the co-live-slot error.
+Sibling loops may reuse the same allocation when each meets these conditions.
+Read-only bindings and cross-iteration prefetch remain guarded.
+With the PyPTO planner, codegen recognizes slots marked by software-pipeline
+lowering in the IR; generating an already lowered program requires no additional
+option. It accepts canonical co-live Vec slots after validating static, uniform
+geometry, the fixed region base, slot stride and alignment. The slot expression must be a constant or
+a nonnegative loop induction variable plus a nonnegative constant, modulo the
+slot count, with index-typed arithmetic throughout. These slot remainders reuse
+the scalar expression emitter to generate `arith.remui`.
 
-Under `PYPTO` no region is emitted at all: a region at `--pto-level=level3` needs
-an explicit base `addr`, which codegen does not emit yet. ptoas is not the limit —
-given a constant `addr` it has derived the same per-slot sync at level3 as at
-level2 since 0.55 ([PTOAS#1106](https://github.com/hw-native-sys/PTOAS/issues/1106),
-closed).
+At level3, schedules with at most one live slot per loop iteration may use
+`pto.alloc_multi_tile addr = <base>`. Co-live prefetch slots, including static
+loops, and runtime or predicated schedules use addressed parent buffers and
+`pto.subview` to avoid the multi-tile synchronization regression above.
+Both preserve the complete slot allocation owned by PyPTO. Dynamic subviews
+currently receive conservative synchronization in stock PTOAS
+([#1587](https://github.com/hw-native-sys/PTOAS/issues/1587)). Unsupported user-declared regions keep
+the ordinary fixed-address `alloc_tile` path, which preserves their separation.
+Untransformed programs continue to use that original path.
+See [LowerPipelineToSlots](../passes/32-lower_pipeline_to_slots.md) for the
+preload/main/drain transformation and its whole-loop fallback rules.
 
 ### Load Operation Transformation
 
-**PyPTO IR**:
-
-```python
-tile_a = pl.load(tensor_a, [0, 0], [32, 32])
-```
-
-**Generated MLIR** (two operations):
-
-```mlir
-# 1. Create partition view
-%3 = pto.partition_view %tensor_view, offsets = [%c0_index, %c0_index],
-                 sizes = [%c32_index, %c32_index]
-                 : !pto.tensor_view<?x?xf32> -> !pto.partition_tensor_view<32x32xf32>
-
-# 2. Load into tile buffer
-pto.tload ins(%3 : !pto.partition_tensor_view<32x32xf32>)
-          outs(%tile_buf : !pto.tile_buf<loc=vec, ...>)
-```
-
-**Key transformations**:
-
-- Tensor parameter → tensor_view lookup
-- Offsets/sizes from `tile.load` arguments
-- Output tile_buf from variable's MemRef with type derived from TileType
+`tile.load` selects a window of the tensor parameter's GM view with `pto.partition_view`,
+using the offsets and sizes from the IR. `pto.tload` reads that window into the result
+tile buffer identified by its MemRef and typed by its TileType.
 
 ### Store Operation Transformation
 
-**PyPTO IR**:
-
-```python
-pl.store(tile_c, [0, 0], tensor_out)
-```
-
-**Generated MLIR**:
-
-```mlir
-# 1. Create partition view for output
-%5 = pto.partition_view %output_view, offsets = [%c0_index, %c0_index],
-                 sizes = [%c32_index, %c32_index]
-                 : !pto.tensor_view<?x?xf32> -> !pto.partition_tensor_view<32x32xf32>
-
-# 2. Store from tile buffer
-pto.tstore ins(%tile_buf : !pto.tile_buf<loc=vec, ...>)
-           outs(%5 : !pto.partition_tensor_view<32x32xf32>)
-```
+`tile.store` selects the destination window with `pto.partition_view`.
+`pto.tstore` reads the source tile buffer and writes that window.
 
 ### Compute Operations
 
 #### Example: Tile Multiplication
 
-PyPTO:
-
-```python
-tile_c = pl.mul(tile_a, tile_b)
-```
-
-MLIR:
-
-```mlir
-pto.tmul ins(%tile_a_buf : !pto.tile_buf<...>,
-             %tile_b_buf : !pto.tile_buf<...>)
-         outs(%tile_c_buf : !pto.tile_buf<...>)
-```
-
-**Result handling**:
-
-- Result variable's MemRef determines output tile_buf
-- Input operands resolved through variable name lookup
-- All `ins`/`outs` clauses include type annotations
+`tile.mul` resolves both input variables to tile buffers for the typed `ins` clause of
+`pto.tmul`. The result's MemRef supplies the buffer for its typed `outs` clause.
+The [complete example](#complete-example) shows both loads, the multiply and the store in one kernel.
 
 ### Source Locations (`loc`)
 
@@ -616,51 +703,7 @@ independently of PyPTO.
 
 ## Boxed Tile Extents
 
-Every `pto.alloc_tile` PyPTO emits is validated against the box grid PTOAS will
-check it against. PTO addresses a boxed tile one box at a time, so a tile whose
-*physical* extent is not a whole number of boxes has no address at all.
-
-The rule mirrors PTOAS' `verifyBoxedTileLayout` exactly:
-
-| Layout | Box (rows x cols) |
-| ------ | ----------------- |
-| fractal 1024 (`Acc`) | 16 x 16 |
-| fractal 512, `slayout = row_major` (`Mat` / `Left`) | 16 x (32 / sizeof(dtype)) |
-| fractal 512, `slayout = col_major` (`Right`, the transposed dual) | (32 / sizeof(dtype)) x 16 |
-| `slayout = none_box` | not boxed — no rule |
-
-with PTOAS' own exemptions kept: the *row* rule is skipped for `Vec` and for a
-single-row tile (the NZ map degenerates there), while the column rule always
-applies. The MX-scale fractal and sub-byte carriers are left to PTOAS, which
-diagnoses them itself.
-
-**Why here rather than in PTOAS.** PTOAS rejects the same shape, but its message
-names its own internals and offers no remedy:
-
-```text
-'pto.alloc_tile' op expects result boxed tile rows to be a multiple of innerRows (16), but got 100
-```
-
-Raising at the emission site instead reports the tile, the axis, the extent to
-reach, and how to reach it:
-
-```text
-a Mat tile of physical shape [100, 128] and dtype fp16 must be a whole number of
-16x16 fractal boxes, but its row extent 100 is not a multiple of 16. PTO addresses
-a boxed tile one box at a time, so a partial box has no address. The *logical*
-extent is free -- allocate 112 on that axis and declare 100 as the tile's
-valid_shape (`valid_shape=` on pl.load / pl.tile.create + pl.set_validshape),
-which moves and computes only the real data. A tensor-level pl.matmul /
-pl.matmul_acc does this for its M axis automatically.
-```
-
-`ComputeAllocTileFields` is the single choke point every allocation passes
-through — the per-variable declaration, the hoisted `extra_alloc_tiles`, and the
-control-flow paths alike — so the check sees exactly what is emitted and cannot
-drift from it. A tensor-level `pl.matmul` / `pl.matmul_acc` never trips it *on
-its M axis*, which is boxed for the user in
-[`ConvertTensorToTileOps`](../passes/11-convert_tensor_to_tile_ops.md#cube-operand-m-axis-boxing).
-The axes that remain the user's responsibility are `K` and `N`.
+See [Boxed tile extent validation](07-boxed-tile-extents.md) for the layout-specific allocation checks, diagnostics, and remedy.
 
 ## Complete Example
 
@@ -789,6 +832,30 @@ The codegen:
 | `DataType::INT8` | `i8` |
 | `DataType::UINT8` | `ui8` |
 
+Tile and Buffer codegen prepare the signed `FloorDiv` and `FloorMod` lowering before function emission.
+A dividend proved non-negative from literals or enclosing loop bounds and a positive constant divisor
+permit `arith.divsi` or `arith.remsi` when the proof holds at the emitted width. Otherwise the emitter
+uses `arith.floordivsi` or a signed remainder with a sign correction.
+
+### Scalar Boolean Casts
+
+`pl.cast(flag, dtype)` maps scalar `False` to numeric zero and `True` to numeric
+one, for both literals and runtime values. BOOL uses MLIR `i1`, but must not be
+interpreted as a signed one-bit integer during conversion.
+
+| Destination | Lowering |
+| ----------- | -------- |
+| Signed integer | `arith.extui` from `i1` to the destination width |
+| Unsigned integer | `arith.extui` to signless `iN`, then bridge to `uiN` |
+| INDEX | `arith.index_castui` |
+| Floating point | Zero-extend to `i32`, then `arith.sitofp` |
+| BOOL | Identity |
+
+The floating-point path uses an integer carrier because direct `(float)bool`
+casts emitted by PTOAS are rejected by A3's device compiler. Ordinary signed
+integer widening still uses sign extension. These rules apply to scalar casts;
+tensor and tile conversion operators have their own lowering.
+
 ### Memory Space Mapping
 
 | PyPTO MemorySpace | PTO Address Space |
@@ -871,173 +938,7 @@ PTO-ISA on either a2a3 or a5, so a runtime-narrowed accumulator consumed by `til
 
 ## Kernel Wrapper Generation (PTO Backend)
 
-When compiling with the PTO backend via `ir.compile()`, a kernel wrapper is automatically generated for each InCore function to bridge the ptoas output to the orchestration calling convention.
-
-### Pipeline
-
-```text
-InCore Function → PTOCodegen → .pto → ptoas → .cpp → kernel_wrapper → kernels/aiv/<name>.cpp
-```
-
-Each InCore function is compiled independently through ptoas. The final wrapper file combines:
-
-1. **Preprocessed ptoas code** (with `__global__ AICORE` → `static`)
-2. **`kernel_entry(__gm__ int64_t* args)`** wrapper that unpacks the args array and forwards to the ptoas function
-
-### Output Structure
-
-When the program contains an Orchestration function, the PTO backend generates the following output structure:
-
-```text
-output_dir/
-├── passes_dump/                     # IR after each pass
-├── ptoas_passes/                    # Optional ptoas IR after each pass
-│   └── <kernel-or-group>/            # ptoas/MLIR-managed dump tree
-├── ptoas/                           # Intermediates
-│   ├── <func_name>.pto              # MLIR from PTOCodegen
-│   └── <func_name>.cpp              # C++ from ptoas
-├── kernels/aiv/
-│   └── <func_name>.cpp              # Final wrapper
-├── orchestration/
-│   └── <orch_func_name>.cpp         # simpler runtime orchestration code
-└── kernel_config.py                 # Runtime/orchestration/kernel config
-```
-
-`ptoas_passes/` is emitted only when `ir.compile(...,
-dump_ptoas_passes=True)` or `RunConfig(dump_ptoas_passes=True)` is used.
-
-The orchestration codegen generates identical orchestration C++ code using the simpler runtime API (`rt_submit_task`, `make_tensor_external`, etc.).
-
-### Runtime configuration (`kernel_config.py`)
-
-`kernel_config.py` exposes a `RUNTIME_CONFIG` dict that the dispatch path reads to launch the program. Stable keys:
-
-| Key | When emitted | Notes |
-| --- | ------------ | ----- |
-| `runtime` | Always | `"tensormap_and_ringbuffer"` (default) or `"host_build_graph"` — the wire name of the `RuntimeKind` selected by `ir.compile(runtime=...)`, or by wrapping the call in `PassContext([], runtime=...)`. |
-| `aicpu_thread_num` | Always (`0`) | `0` selects the runtime's architecture default (a2a3: 4; a5: 5); callers may explicitly override it. |
-
-The runtime is carried by `PassContext` as an `ir::RuntimeKind`, not by a
-codegen-only argument, so passes that must legalize IR for a specific runtime
-switch on `PassContext::GetRuntime()` rather than comparing strings. It is an
-enum rather than a name because the set is closed — one enumerator per
-implementation under `runtime/src/<arch>/runtime/` — so a typo is a compile
-error instead of a value that surfaces much later as an opaque CCEC error about
-a nonexistent include directory.
-
-The wire name crosses the ABI boundary in exactly one place each way:
-`ir::RuntimeKindToName` when writing `kernel_config.py`, and
-`ir::RuntimeKindFromName` when reading one back. Both are re-exported to Python
-as `passes.runtime_kind_to_name` / `passes.runtime_kind_from_name`.
-
-The runtime is also part of the `@pl.jit` cache key, so a `host_build_graph`
-call cannot reuse an artifact compiled for `tensormap_and_ringbuffer`, whose
-`kernel_config.py` names a runtime no matching worker would bind.
-
-### Argument Unpacking
-
-The wrapper unpacks `int64_t* args` following the standard convention:
-
-| Parameter Type | Unpacking Pattern |
-| -------------- | ----------------- |
-| `TensorType` | `ChipTensor*` → `buffer.addr` → typed pointer |
-| `ScalarType` | `uint64_t` → union decode → typed value |
-
-### SPMD Identity Parameters
-
-`tile.get_block_idx()`, `tile.get_block_num()`, and `tile.get_subblock_idx()`
-lower to synthetic `i32` parameters that PTOCodegen appends at the **end** of
-the `func.func` signature using named SSAs (`%__pypto_spmd_block_idx`,
-`%__pypto_spmd_block_num`, `%__pypto_spmd_subblock_idx`). The IR contract for
-these ops is unchanged — the synthetic params live only in the generated
-MLIR / C++ and never appear in `Function.params`. They are appended in the
-canonical order `block_idx, block_num, subblock_idx`, each gated
-independently on the ops the function actually uses.
-
-```mlir
-func.func @spmd_kernel(%arg0: !pto.ptr<f32>, %arg1: !pto.ptr<f32>,
-                       %__pypto_spmd_block_idx: i32,
-                       %__pypto_spmd_block_num: i32)
-                       attributes { ... } {
-  %0 = arith.index_cast %__pypto_spmd_block_idx : i32 to index
-  // ... use %0 as the block index ...
-}
-```
-
-The kernel wrapper resolves the runtime values once from
-`intrinsic.h::get_block_idx(args)` / `get_block_num(args)` and forwards them
-as the trailing two call args:
-
-```cpp
-extern "C" __aicore__ __attribute__((always_inline))
-void kernel_entry(__gm__ int64_t* args) {
-    // Read logical SPMD block identity from runtime dispatch payload
-    int32_t __pypto_spmd_block_idx = get_block_idx(args);
-    int32_t __pypto_spmd_block_num = get_block_num(args);
-
-    // ... tensor / scalar / dyn-dim unpacking ...
-
-    // Forward to ptoas-generated function (block args at the end)
-    spmd_kernel(a, out, __pypto_spmd_block_idx, __pypto_spmd_block_num);
-}
-```
-
-**subblock_idx (AIV lane).** `tile.get_subblock_idx()` uses the same
-synthetic-param channel: the wrapper resolves it from
-`intrinsic.h::get_sub_block_id(args)` (the runtime per-core lane id the
-scheduler stores in `GlobalContext.sub_block_id`) and appends
-`__pypto_spmd_subblock_idx` after any block-identity args. It deliberately
-reads the runtime lane id rather than the ccec `get_subblockid()` register,
-which returns a stale value under the `tensormap_and_ringbuffer` dispatch.
-
-Split AIV FIFO endpoints use that runtime value even when the tensor program
-does not call `tile.get_subblock_idx()`: after PTOAS lowers a split endpoint,
-the wrapper backend forwards the lane as the third argument of PTO-ISA's
-explicit `TPUSH(pipe, tile, subblock_id)` / `TPOP(...)` overload. If the
-function has no synthetic subblock parameter already, the backend adds a
-private trailing parameter to the generated function. The explicit overload
-derives the byte offset from each call's actual tile type, so one automatic
-pipe can safely carry differently sized sequential transfers. Like block
-identity, the wrapper resolves the runtime lane unconditionally because
-`GlobalContext.sub_block_id` is populated by the scheduler on every platform.
-The endpoint argument is build-guarded: device builds pass the lane to the
-explicit overload, while CPU simulation and in-core cost-model builds retain
-PTO-ISA's normal two-argument endpoint because those implementations already
-model their lane context and do not expose the device-only explicit-lane
-overload.
-
-**Detection scope.** Both layers detect SPMD usage on a per-function basis:
-
-- `MemRefCollectorVisitor::UsesSpmdBlockOps` / `UsesSubblockOp` (C++,
-  `src/codegen/pto/pto_codegen.cpp`) drive whether PTOCodegen appends the
-  block / subblock params to a given function's signature.
-- `_uses_spmd_block_ops` / `_uses_dynamic_subblock_id` (Python,
-  `python/pypto/backend/pto_backend.py`) drive whether the wrapper appends the
-  matching locals to the inner call site. Split `TPUSH` / `TPOP` endpoints are
-  additionally detected by `_runtime_split_fifo_endpoint_counts`; they reuse
-  that subblock argument or request the private one described above.
-
-For non-SPMD sibling functions in an SPMD group (`group_uses_spmd=True` but
-the function itself does not call `tile.get_block_*`), the wrapper still
-declares the two block locals because the `__gm_pipe_buffer` sharding logic in
-`_generate_arg_unpacking` consumes them — but it does **not** append them to
-the inner call, matching the function's MLIR signature.
-
-This replaces the earlier macro-shadow + `[[block_local]] static` /
-`static thread_local` bridge plus `#pragma push_macro` / `#undef` /
-`pop_macro` dance. Block and lane identity now flow through the call graph like
-every other per-launch value (tensor pointers, scalar args, dynamic dims).
-
-### Implementation
-
-**Module**: `python/pypto/backend/pto_backend.py`
-
-Key functions:
-
-- `generate()` — entry point: produces all PTO backend files (kernels + orchestration + config)
-- `_preprocess_ptoas_output()` — strips duplicate includes, makes functions static
-- `_generate_arg_unpacking()` — generates C++ unpacking code from IR parameter types
-- `_generate_kernel_wrapper()` — assembles the complete wrapper file
+The PTO backend wraps each ptoas-generated InCore function for runtime dispatch. See [PTO Kernel Wrapper Generation](02-kernel_wrapper.md) for the output layout, runtime configuration, argument unpacking, and SPMD identity parameters.
 
 ## See Also
 

@@ -40,7 +40,9 @@
  *             shapes / valid_shape rewritten into blocked coordinates, while
  *             its result ``TileType`` is preserved verbatim: the GM partition
  *             becomes rank-5 but the destination tile stays the logical
- *             2-D ``[N_TILE, K_TILE]``.
+ *             2-D ``[N_TILE, K_TILE]``. Supported FP32 Acc ``tile.store`` calls
+ *             similarly receive blocked offsets and an explicit rank-5 GM
+ *             partition while retaining the two-dimensional source tile.
  *
  * After this pass no logical-shaped NZ TensorType survives, so nothing
  * downstream — including codegen, which derives every rank from
@@ -49,7 +51,7 @@
  * ``GetTensorViewTypeString`` and the ``tile.load`` ``partition_view`` emitter
  * each read the rank independently and must agree.
  *
- * Ordering constraints (see docs/en/dev/passes/15-block_nz_tensor_views.md):
+ * Ordering constraints (see docs/en/dev/passes/16-block_nz_tensor_views.md):
  *   * after ConvertTensorToTileOps / LowerCompositeOps — the ``tile.load`` ops
  *     Phase 2 rewrites must already exist;
  *   * after FlattenTileNdTo2D — declared as a ``TileOps2D`` requirement. The
@@ -59,45 +61,55 @@
  *     rejects. FlattenTileNdTo2D skips its ND2NZ source-window collapse for an
  *     NZ source, so the logical window is still intact when this pass runs.
  *
- * Milestone 1 scope: read-only, matmul operands only (``target_memory=Mat``),
+ * Loads support matmul operands only (``target_memory=Mat``),
  * whole-byte dtypes, static shapes, fractal-aligned shapes and slice offsets. A
  * slice offset may be symbolic when its alignment is *provable* — see
- * ``NzOffsetFactStore`` below and ``DivideIndexExactly`` in
+ * the shared ``ScalarOffsetFactStore`` and ``BlockNzOffsets`` in
  * ``tensor_view_semantics.h``. Everything outside that is rejected with a
  * diagnostic naming the authoring fix — an NZ tensor must never be silently
- * mis-addressed.
+ * mis-addressed. A2/A3 supports plain FP32 Acc -> FP32 NZ stores over complete
+ * parent rows and one batch panel. A5 supports complete-box FP8 Vec NZ stores.
+ * See ``BlockTileStoreArgs`` for both contracts.
  */
 
 #include <any>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/phase.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/mutator.h"
-#include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
+#include "pypto/ir/transforms/utils/vec_nz_store.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -199,87 +211,6 @@ bool IsWholeTensorFlatten(const CallPtr& op) {
   }
   return logical_elements == flat_extent->value_;
 }
-
-/// Index bindings a symbolic slice offset has to be proven against.
-///
-/// A slice offset arrives at the ``tile.load`` as the SSA name it was bound to,
-/// so the arithmetic that makes it fractal-aligned lives elsewhere in the
-/// function — in the ``AssignStmt`` that defined it (``n0 = nb * 256``) or in
-/// the ``ForStmt`` that bounds it (``for k0 in pl.pipeline(512, 4096, 512)``).
-/// This collects both in one read-only walk, so the rewrite itself stays a
-/// constant-time lookup and the pass stays O(N).
-///
-/// Collected from the *pre-mutation* body: the mutator only substitutes NZ
-/// tensor Vars, so an index Var is the same node before and after.
-class NzOffsetFactStore {
- public:
-  explicit NzOffsetFactStore(const StmtPtr& body) {
-    if (!body) return;
-    Collector collector(this);
-    collector.VisitStmt(body);
-  }
-
-  /// A view of this store. The callbacks capture ``this``, so the store must
-  /// outlive every use of the returned facts.
-  [[nodiscard]] tensor_view_semantics::NzOffsetFacts Facts() const {
-    tensor_view_semantics::NzOffsetFacts facts;
-    facts.definition = [this](const VarPtr& var) -> ExprPtr {
-      auto it = definitions_.find(var);
-      return it == definitions_.end() ? nullptr : it->second;
-    };
-    facts.loop_range = [this](const VarPtr& var) -> std::pair<ExprPtr, ExprPtr> {
-      auto it = loop_bindings_.find(var);
-      if (it == loop_bindings_.end()) return {nullptr, nullptr};
-      return it->second;
-    };
-    facts.is_non_negative = [this](const VarPtr& var) {
-      // The SPMD block index is a lane number, so it is never negative.
-      return non_negative_vars_.count(var) != 0;
-    };
-    return facts;
-  }
-
- private:
-  class Collector : public IRVisitor {
-   public:
-    explicit Collector(NzOffsetFactStore* store) : store_(store) {}
-
-   protected:
-    void VisitStmt_(const AssignStmtPtr& op) override {
-      // Scalars only: a tensor / tile definition can never be part of an index
-      // expression, and keeping them out bounds the map to the index IR.
-      if (op->var_ && As<ScalarType>(op->var_->GetType())) {
-        store_->definitions_.emplace(op->var_, op->value_);
-        // A block index or block count is a lane number, so it is non-negative
-        // by construction. That is an operator fact rather than a structural
-        // one, which is why it is recorded here rather than derived by the
-        // geometry helpers.
-        auto call = As<Call>(op->value_);
-        if (call && (IsOp(call, "tile.get_block_idx") || IsOp(call, "tile.get_block_num"))) {
-          store_->non_negative_vars_.insert(op->var_);
-        }
-      }
-      IRVisitor::VisitStmt_(op);
-    }
-
-    void VisitStmt_(const ForStmtPtr& op) override {
-      // Symbolic bounds are recorded too: the proofs recurse into them, so a
-      // strided loop that starts at the block index is as provable as one that
-      // starts at a literal.
-      if (op->loop_var_ && op->start_ && op->step_) {
-        store_->loop_bindings_.emplace(op->loop_var_, std::make_pair(op->start_, op->step_));
-      }
-      IRVisitor::VisitStmt_(op);
-    }
-
-   private:
-    NzOffsetFactStore* store_;
-  };
-
-  std::unordered_map<VarPtr, ExprPtr> definitions_;
-  std::unordered_map<VarPtr, std::pair<ExprPtr, ExprPtr>> loop_bindings_;
-  std::unordered_set<VarPtr> non_negative_vars_;
-};
 
 /// Positions in a blocked NZ shape ``[B, C/c0, R/16, 16, c0]``.
 constexpr size_t kNzColumnBlockDim = 1;
@@ -418,14 +349,12 @@ class BlockNzMutator : public IRMutator {
   }
 
   ExprPtr VisitExpr_(const CallPtr& op) override {
-    std::vector<ExprPtr> new_args;
-    new_args.reserve(op->args_.size());
-    bool args_changed = false;
-    for (const auto& arg : op->args_) {
-      auto new_arg = IRMutator::VisitExpr(arg);
-      if (new_arg.get() != arg.get()) args_changed = true;
-      new_args.push_back(std::move(new_arg));
-    }
+    // Reuse the generic traversal so expression-valued attributes follow the
+    // same substitutions as operands (dump/alias metadata can name tensors).
+    auto visited = As<Call>(IRMutator::VisitExpr_(op));
+    INTERNAL_CHECK_SPAN(visited, op->span_) << "Internal error: Call mutation must preserve its kind";
+    std::vector<ExprPtr> new_args = visited->args_;
+    bool args_changed = visited.get() != op.get();
 
     // Scan *every* operand, not just the first. An NZ tensor can appear in any
     // position — `tile.store`'s destination is argument 2 — and phase 1 has
@@ -442,20 +371,17 @@ class BlockNzMutator : public IRMutator {
     // params are blocked when that function is transformed.
     const bool is_function_call = static_cast<bool>(As<GlobalVar>(op->op_));
     if (!nz_args.empty() && !is_function_call) {
-      // Name the store case directly: annotating an Out/InOut tensor pl.NZ is
-      // the likely authoring mistake, and "read-only" is the actionable fact.
-      CHECK_SPAN(!IsOp(op, "tile.store"), op->span_)
-          << "NZ layout is read-only: an NZ tensor cannot be a store destination. "
-          << "Annotate the output tensor as pl.ND.";
+      const bool is_store = IsOp(op, "tile.store") && nz_args.size() == 1 && nz_args[0] == 2;
       const bool is_load = IsOp(op, "tile.load");
       const bool is_slice = IsOp(op, "tensor.slice");
       const bool is_flatten = IsWholeTensorFlatten(op);
-      CHECK_SPAN((is_load || is_slice || is_flatten) && nz_args.size() == 1 && nz_args[0] == 0, op->span_)
+      CHECK_SPAN(is_store || ((is_load || is_slice || is_flatten) && nz_args.size() == 1 && nz_args[0] == 0),
+                 op->span_)
           << "NZ layout currently supports only 'tile.load' and 'tensor.slice' reading the tensor as "
-          << "their source, plus a whole-tensor 'tensor.reshape' flatten, but it is used by '"
-          << op->op_->name_ << "' at argument " << nz_args[0]
-          << ". NZ tensors are read-only matmul operands in this release.";
-      auto logical_type = AsTensorTypeLike(op->args_[0]->GetType());
+          << "their source, a whole-tensor 'tensor.reshape' flatten, and supported 'tile.store' "
+          << "destinations, but it is used by '" << op->op_->name_ << "' at argument " << nz_args[0]
+          << ". Use pl.ND for unsupported NZ consumers or writers.";
+      auto logical_type = AsTensorTypeLike(op->args_[is_store ? 2 : 0]->GetType());
       INTERNAL_CHECK_SPAN(logical_type, op->span_)
           << "Internal error: the NZ source of '" << op->op_->name_ << "' must be a tensor";
       const std::vector<ExprPtr>& logical_shape = logical_type->shape_;
@@ -463,20 +389,37 @@ class BlockNzMutator : public IRMutator {
       // and the result is already ND.
       if (!is_flatten) {
         args_changed = true;
-        new_args = is_load ? BlockTileLoadArgs(op, std::move(new_args), logical_shape)
-                           : BlockTensorSliceArgs(op, std::move(new_args), logical_shape);
+        if (is_store) {
+          new_args = BlockTileStoreArgs(op, std::move(new_args), logical_shape);
+        } else {
+          new_args = is_load ? BlockTileLoadArgs(op, std::move(new_args), logical_shape)
+                             : BlockTensorSliceArgs(op, std::move(new_args), logical_shape);
+        }
       }
     }
 
-    auto new_return_type = BlockNzType(op->GetType(), op->span_);
+    auto new_return_type = BlockNzType(visited->GetType(), op->span_);
     const bool type_changed = new_return_type.get() != op->GetType().get();
     if (!args_changed && !type_changed) return op;
 
     // Direct ctor, not OpRegistry::Create: re-deducing ``tile.load``'s type
     // from the now rank-5 shapes argument would turn the destination tile into
     // a rank-5 TileType. The GM partition is blocked; the tile is not.
-    return std::make_shared<Call>(op->op_, std::move(new_args), op->kwargs_, op->attrs_,
+    return std::make_shared<Call>(op->op_, std::move(new_args), visited->kwargs_, visited->attrs_,
                                   std::move(new_return_type), op->span_);
+  }
+
+  ExprPtr VisitExpr_(const SubmitPtr& op) override {
+    // The base mutator preserves task dependencies and launch operands, but
+    // only remaps expressions inside the result type. NZ blocking also changes
+    // its geometry, including the tensor elements before the TaskId suffix.
+    auto visited = As<Submit>(IRMutator::VisitExpr_(op));
+    INTERNAL_CHECK_SPAN(visited, op->span_) << "Internal error: Submit mutation must preserve its kind";
+    auto new_type = BlockNzType(visited->GetType(), op->span_);
+    if (new_type.get() == visited->GetType().get()) return visited;
+    return std::make_shared<Submit>(visited->op_, visited->args_, visited->deps_, visited->kwargs_,
+                                    visited->attrs_, std::move(new_type), visited->span_, visited->core_num_,
+                                    visited->sync_start_, visited->allow_early_resolve_, visited->predicate_);
   }
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
@@ -489,6 +432,128 @@ class BlockNzMutator : public IRMutator {
   }
 
  private:
+  /// Lower a proven Acc or supported Vec -> NZ store. Reuse the existing fourth operand
+  /// for the physical partition; deriving it in the emitter from the 2-D tile
+  /// would lose the NZ column-block / row-fractal axes.
+  std::vector<ExprPtr> BlockTileStoreArgs(const CallPtr& op, std::vector<ExprPtr> args,
+                                          const std::vector<ExprPtr>& logical_shape) {
+    INTERNAL_CHECK_SPAN(args.size() == 3 || args.size() == 4, op->span_)
+        << "Internal error: tile.store expects (tile, offsets, tensor[, shapes])";
+    const auto* ctx = PassContext::Current();
+    const backend::BackendHandler* handler = nullptr;
+    if (backend::BackendConfig::IsConfigured()) {
+      handler = ctx ? ctx->GetBackendHandler() : backend::BackendConfig::GetBackend()->GetHandler();
+    }
+    auto tile = As<TileType>(op->args_[0]->GetType());
+    auto tensor = AsTensorTypeLike(op->args_[2]->GetType());
+    INTERNAL_CHECK_SPAN(tile && tensor, op->span_)
+        << "Internal error: NZ tile.store requires a tile source and tensor destination";
+    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+    const auto& valid = view.valid_shape;
+    const bool vector_store = tile->GetMemorySpace() == MemorySpace::Vec;
+    if (vector_store) {
+      ValidateVecFp8NzStore(op, tile, tensor, handler);
+    } else {
+      CHECK_SPAN(tile->dtype_ == DataType::FP32 && tensor->dtype_ == DataType::FP32 &&
+                     tile->GetMemorySpace() == MemorySpace::Acc,
+                 op->span_)
+          << "NZ tile.store supports only an FP32 Acc tile into an FP32 NZ tensor. "
+          << "Use an FP32 matmul accumulator, or store to pl.ND.";
+      CHECK_SPAN(handler && handler->GetAccToNzGmStoreMaxCols() > 0, op->span_)
+          << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
+      CHECK_SPAN(tile->shape_.size() == 2 && valid.size() == 2, op->span_)
+          << "NZ tile.store requires a two-dimensional Acc tile.";
+      CHECK_SPAN(view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
+                     view.fractal == tile_view_semantics::kAccFractal,
+                 op->span_)
+          << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
+      // Validate authoring semantics here, before choosing physical Acc tiles.
+      // N and L0C capacity may exceed one instruction until automatic tiling;
+      // M stays whole and must already fit TStoreAccNz2nz's 16-bit row field.
+      constexpr auto max_rows = std::numeric_limits<uint16_t>::max();
+      for (size_t axis = 0; axis < 2; ++axis) {
+        auto physical = As<ConstInt>(tile->shape_[axis]);
+        auto extent = As<ConstInt>(valid[axis]);
+        CHECK_SPAN(physical && extent && physical->value_ == extent->value_ && extent->value_ > 0 &&
+                       extent->value_ % 16 == 0 && (axis != 0 || extent->value_ <= max_rows),
+                   op->span_)
+            << "NZ tile.store requires a static, fully valid Acc tile with rows and columns divisible by 16, "
+            << "and rows <= " << max_rows << ". Partial or dynamic Acc tiles are not supported.";
+      }
+      CHECK_SPAN(op->GetKwarg<int>("atomic", 0) == static_cast<int>(AtomicType::kNone) &&
+                     !GetOptionalDoubleKwarg(op->kwargs_, "pre_quant").has_value() &&
+                     !op->GetKwarg<bool>("pre_relu", false),
+                 op->span_)
+          << "NZ tile.store does not support atomic, pre_quant, or pre_relu. Use a plain FP32 writeback.";
+      CHECK_SPAN(IsValidSTPhase(op->GetKwarg<int>("st_phase", static_cast<int>(STPhase::kUnspecified))),
+                 op->span_)
+          << "NZ tile.store st_phase must be STPhase.Unspecified or STPhase.Final.";
+    }
+    auto offsets = As<MakeTuple>(args[1]);
+    INTERNAL_CHECK_SPAN(offsets, op->span_) << "Internal error: tile.store offsets must be a MakeTuple";
+    const size_t rank = logical_shape.size();
+    CHECK_SPAN(rank >= 2 && offsets->elements_.size() == rank, op->span_)
+        << "NZ tile.store offsets must have the destination tensor's logical rank.";
+
+    // FlattenTileNdTo2D may already have supplied a tensor-rank window. Keep
+    // and validate it, particularly its leading batch slots, instead of
+    // silently replacing a multi-panel transfer with a one-panel write.
+    std::vector<ExprPtr> window(rank, std::make_shared<ConstInt>(1, DataType::INDEX, op->span_));
+    window[rank - 2] = valid[0];
+    window[rank - 1] = valid[1];
+    if (args.size() == 4) {
+      auto explicit_window = As<MakeTuple>(args[3]);
+      INTERNAL_CHECK_SPAN(explicit_window, op->span_)
+          << "Internal error: tile.store partition sizes must be a MakeTuple";
+      CHECK_SPAN(explicit_window->elements_.size() == rank, op->span_)
+          << "NZ tile.store partition sizes must have the destination tensor's logical rank.";
+      for (size_t axis = 0; axis < rank; ++axis) {
+        auto given = As<ConstInt>(explicit_window->elements_[axis]);
+        auto expected = As<ConstInt>(window[axis]);
+        CHECK_SPAN(given && expected && given->value_ == expected->value_, op->span_)
+            << "NZ tile.store must transfer exactly one full Acc tile in a single batch panel.";
+      }
+    }
+    // The load helper already proves the trailing alignment and sign. Leading
+    // axes need a sign proof too for writes: partition_view clamps a negative
+    // offset to zero, which would otherwise overwrite an unintended panel.
+    for (size_t axis = 0; axis + 2 < rank; ++axis) {
+      int budget = tensor_view_semantics::kNzDivideStepBudget;
+      CHECK_SPAN(tensor_view_semantics::IsProvableNonNegative(offsets->elements_[axis], facts_, &budget),
+                 op->span_)
+          << "NZ tile.store requires provably non-negative leading batch offsets.";
+    }
+    args[1] = BlockTupleArg(args[1], logical_shape, tensor->dtype_, op->span_, /*is_offsets=*/true, facts_);
+    auto sizes = std::make_shared<MakeTuple>(
+        tensor_view_semantics::BlockNzShape(window, tensor->dtype_, op->span_), op->span_);
+    if (args.size() == 4) {
+      args[3] = sizes;
+    } else {
+      args.push_back(sizes);
+    }
+    // Check the already-proved/folded coordinates. Inspecting the authored
+    // expression instead could reject an SSA offset proven to equal zero.
+    // The ISA uses the partition height as its NZ column-block pitch, so each
+    // store must keep the complete parent row extent at row origin zero.
+    auto blocked_offsets = As<MakeTuple>(args[1]);
+    INTERNAL_CHECK_SPAN(
+        blocked_offsets && blocked_offsets->elements_.size() == tensor_view_semantics::kNzBlockedRank,
+        op->span_)
+        << "Internal error: blocked NZ store offsets must have rank 5";
+    if (!vector_store) {
+      auto row_offset = As<ConstInt>(blocked_offsets->elements_[2]);
+      auto parent_rows = As<ConstInt>(logical_shape[rank - 2]);
+      auto rows = As<ConstInt>(valid[0]);
+      CHECK_SPAN(
+          parent_rows && rows && parent_rows->value_ == rows->value_ && row_offset && row_offset->value_ == 0,
+          op->span_)
+          << "NZ tile.store must cover all rows of its destination at row offset 0: PTO-ISA's Acc NZ store "
+          << "uses the partition height as its column-block stride. Stack independent panels on a leading "
+          << "batch axis, or store to pl.ND.";
+    }
+    return args;
+  }
+
   /// Rewrite ``tensor.slice``'s (shapes, offsets) into blocked coordinates.
   ///
   /// Only a window that narrows the *leading* axes is representable. A blocked
@@ -670,7 +735,7 @@ class BlockNzMutator : public IRMutator {
 
 /// Block one function: params, return types, body. Returns the input unchanged
 /// when the function carries no NZ tensor.
-FunctionPtr TransformFunction(const FunctionPtr& func) {
+FunctionPtr TransformFunction(const FunctionPtr& func, const scalar_offset_facts::ScalarOffsetFacts& facts) {
   if (func->HasAttr(kNzBlockedAttr)) return func;
 
   bool params_changed = false;
@@ -698,9 +763,7 @@ FunctionPtr TransformFunction(const FunctionPtr& func) {
     new_return_types.push_back(std::move(new_rt));
   }
 
-  // The store owns the maps the facts read, so it must outlive the mutator.
-  NzOffsetFactStore fact_store(func->body_);
-  BlockNzMutator mutator(fact_store.Facts());
+  BlockNzMutator mutator(facts);
   for (const auto& [old_var, new_var] : param_substitutions) {
     mutator.AddSubstitution(old_var, new_var);
   }
@@ -714,6 +777,14 @@ FunctionPtr TransformFunction(const FunctionPtr& func) {
   if (params_changed) new_func->params_ = std::move(new_params);
   if (returns_changed) new_func->return_types_ = std::move(new_return_types);
   if (body_changed) new_func->body_ = std::move(new_body);
+  // Function attrs share the body's Var identities (e.g. extern return
+  // parameters), so they must follow the same cached substitutions.
+  for (auto& [key, value] : new_func->attrs_) {
+    if (auto remapped =
+            MapAttrExprs(value, [&mutator](const ExprPtr& expr) { return mutator.VisitExpr(expr); })) {
+      value = std::move(*remapped);
+    }
+  }
   new_func->attrs_.emplace_back(kNzBlockedAttr, std::any(true));
   return new_func;
 }
@@ -724,10 +795,12 @@ namespace pass {
 
 Pass BlockNzTensorViews() {
   auto pass_func = [](const ProgramPtr& program) -> ProgramPtr {
+    scalar_offset_facts::ScalarOffsetFactStore fact_store(program);
+    auto facts = fact_store.Facts();
     bool modified = false;
     std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;
     for (const auto& [gvar, func] : program->functions_) {
-      auto new_func = TransformFunction(func);
+      auto new_func = TransformFunction(func, facts);
       if (new_func.get() != func.get()) modified = true;
       new_functions[gvar] = std::move(new_func);
     }

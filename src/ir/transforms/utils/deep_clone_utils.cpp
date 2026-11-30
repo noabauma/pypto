@@ -11,6 +11,7 @@
 
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -29,7 +30,6 @@
 #include "pypto/ir/reflection/field_traits.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
-#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -72,13 +72,46 @@ class DeepCloneMutator : public IRMutator {
   // traversal and reconstruction. This ensures VisitExpr_(VarPtr) finds
   // the fresh copies during its map lookup.
 
+  StmtPtr VisitStmt_(const SimtScopeStmtPtr& op) override {
+    std::vector<std::pair<const Var*, ExprPtr>> saved;
+    for (const auto& var : op->private_scalars_) {
+      auto it = expr_map_.find(var.get());
+      saved.emplace_back(var.get(), it == expr_map_.end() ? nullptr : it->second);
+      // The scalar belongs to the caller binding. Assignments inside this
+      // execution domain update only the helper's eventual private parameter.
+      expr_map_[var.get()] = VisitExpr(var);
+    }
+    auto result = IRMutator::VisitStmt_(op);
+    for (const auto& [var, prior] : saved) {
+      if (prior) {
+        expr_map_[var] = prior;
+      } else {
+        expr_map_.erase(var);
+      }
+    }
+    return result;
+  }
+
+  StmtPtr VisitStmt_(const SimtLaunchStmtPtr& op) override {
+    if (clone_def_vars_) PreRegisterDefFields(*op);
+    auto result = std::static_pointer_cast<const SimtLaunchStmt>(IRMutator::VisitStmt_(op));
+    // The base visitor may retype a result to match a substituted argument.
+    // Publish that final definition in the map used by later uses and GetVarMap.
+    for (size_t i = 0; i < op->results_.size(); ++i) {
+      if (result->results_[i] != op->results_[i]) {
+        expr_map_[op->results_[i].get()] = result->results_[i];
+      }
+    }
+    return result;
+  }
+
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     if (clone_def_vars_) PreRegisterDefFields(*op);
     return IRMutator::VisitStmt_(op);
   }
 
   StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    if (clone_def_vars_) PreRegisterDefFields(*op);
+    PreRegisterDefFields(*op);
     return IRMutator::VisitStmt_(op);
   }
 
@@ -88,7 +121,7 @@ class DeepCloneMutator : public IRMutator {
   }
 
   StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    if (clone_def_vars_) PreRegisterDefFields(*op);
+    PreRegisterDefFields(*op);
     return IRMutator::VisitStmt_(op);
   }
 
@@ -102,20 +135,13 @@ class DeepCloneMutator : public IRMutator {
   }
 
   ExprPtr VisitExpr_(const IterArgPtr& op) override {
-    auto it = expr_map_.find(op.get());
-    if (it != expr_map_.end()) {
-      return it->second;
+    // A use of an enclosing loop's carry is external to this subtree, just
+    // like an external Var. Cloning it here would create an unbound identity.
+    // Local carries are registered at their loop's DefField before any uses.
+    if (!expr_map_.count(op.get()) && pending_iter_args_.count(op.get())) {
+      CloneIterArg(op);
     }
-    // Create fresh IterArg with cloned initValue_ and a remapped type — the
-    // type may embed expressions (shape dims, TileView/TensorView fields,
-    // MemRef byte_offset) that reference Vars in expr_map_.
-    INTERNAL_CHECK_SPAN(op->initValue_, op->span_) << "IterArg has null initValue";
-    auto new_init = IRMutator::VisitExpr(op->initValue_);
-    auto new_type = RemapType(op->GetType());
-    auto fresh =
-        std::make_shared<IterArg>(op->name_hint_, std::move(new_type), std::move(new_init), op->span_);
-    expr_map_[op.get()] = fresh;
-    return fresh;
+    return VisitExpr_(std::static_pointer_cast<const Var>(op));
   }
 
   ExprPtr VisitExpr_(const MemRefPtr& op) override {
@@ -158,6 +184,7 @@ class DeepCloneMutator : public IRMutator {
     if (it != expr_map_.end()) {
       return it->second;
     }
+    if (unchanged_windows_.count(op.get())) return op;
     // Mirror MemRef: remap base_ through the mutator so substitutions on the
     // alloc Ptr Var propagate; remap size_ similarly so symbolic sizes pick up
     // any var substitutions.
@@ -169,8 +196,16 @@ class DeepCloneMutator : public IRMutator {
       }
     }
     auto new_size = op->size_ ? IRMutator::VisitExpr(op->size_) : op->size_;
+    // A view may capture a slot owned by an enclosing domain. Preserve that
+    // identity unless cloning/substitution actually changes its base or size.
+    // Definition and Call/Submit types use RemapTypeViaVisitor, so all links
+    // share this cache when the storage itself does need a replacement.
+    if (new_base == op->base_ && new_size == op->size_) {
+      unchanged_windows_.insert(op.get());
+      return op;
+    }
     auto fresh = std::make_shared<WindowBuffer>(std::move(new_base), std::move(new_size), op->load_from_host_,
-                                                op->store_to_host_, op->span_);
+                                                op->store_to_host_, op->span_, op->memory_source_, op->init_);
     expr_map_[op.get()] = fresh;
     return fresh;
   }
@@ -181,56 +216,46 @@ class DeepCloneMutator : public IRMutator {
   /// embedded MemRef's byte_offset are substituted via expr_map_ — otherwise
   /// the fresh Var's type would still reference the caller's old Var pointers.
   void CloneVar(const VarPtr& op) {
+    if (!clone_def_vars_) return;
     if (expr_map_.count(op.get())) return;  // Already mapped (e.g. pre-seeded)
     // Check if the actual runtime type is MemRef / WindowBuffer — don't create a
     // plain Var for those; their dedicated VisitExpr_ overloads handle cloning.
     if (op->GetKind() == ObjectKind::MemRef || op->GetKind() == ObjectKind::WindowBuffer) {
       return;
     }
-    auto new_type = RemapType(op->GetType());
+    auto new_type = RemapTypeViaVisitor(op->GetType());
     auto name = fresh_name_ ? fresh_name_(op->name_hint_) : op->name_hint_;
     auto fresh = std::make_shared<Var>(std::move(name), std::move(new_type), op->span_);
     expr_map_[op.get()] = fresh;
   }
 
-  /// Remap expressions inside a TypePtr (shape, TileView/TensorView fields, MemRef).
-  /// Recurses into TupleType element types so nested shaped types pick up
-  /// substitutions too. Returns the original pointer unchanged if nothing
-  /// inside references a remapped var.
-  TypePtr RemapType(const TypePtr& type) {
-    if (!type) return type;
-    // TupleType element types may themselves embed remappable expressions.
-    if (auto tuple_type = std::dynamic_pointer_cast<const TupleType>(type)) {
-      std::vector<TypePtr> new_types;
-      new_types.reserve(tuple_type->types_.size());
-      bool changed = false;
-      for (const auto& elem : tuple_type->types_) {
-        auto new_elem = RemapType(elem);
-        if (new_elem.get() != elem.get()) {
-          changed = true;
-        }
-        new_types.push_back(std::move(new_elem));
-      }
-      if (!changed) return type;
-      return std::make_shared<TupleType>(std::move(new_types));
+  /// Discover all loop-owned carries before cloning any of them. A carry's
+  /// type may reference a sibling later in the list; resolve that definition
+  /// lazily without mistaking external captures for locally owned variables.
+  void CloneIterArgs(const std::vector<IterArgPtr>& iter_args) {
+    for (const auto& op : iter_args) {
+      if (op && !expr_map_.count(op.get())) pending_iter_args_.insert(op.get());
     }
-    // Remap the embedded MemRef (if any) so its byte_offset_ expression picks up
-    // substitutions. Dispatches through VisitExpr_(const MemRefPtr&), which creates
-    // a fresh MemRef with the mutated offset and caches it in expr_map_.
-    auto original_memref_opt = GetTypeMemRef(type);
-    std::optional<MemRefPtr> new_memref_opt = original_memref_opt;
-    if (original_memref_opt.has_value()) {
-      auto remapped = IRMutator::VisitExpr(*original_memref_opt);
-      if (auto as_memref = std::dynamic_pointer_cast<const MemRef>(remapped)) {
-        new_memref_opt = as_memref;
-      }
+    for (const auto& op : iter_args) {
+      if (op) CloneIterArg(op);
     }
-    return CloneTypeWithMemRefAndRemapExprs(type, new_memref_opt,
-                                            [this](const ExprPtr& e) { return IRMutator::VisitExpr(e); });
   }
 
-  /// Use GetFieldDescriptors to find DefField VarPtr/vector<VarPtr> entries
-  /// and pre-register fresh copies in expr_map_.
+  /// Clone a carry only at its definition, remapping its seed and type in the
+  /// enclosing scope. Even pre-SSA cloning (clone_def_vars=false) must remap
+  /// local loop seeds when an enclosing unrolled index is substituted.
+  void CloneIterArg(const IterArgPtr& op) {
+    if (expr_map_.count(op.get())) return;
+    INTERNAL_CHECK_SPAN(op->initValue_, op->span_) << "IterArg has null initValue";
+    auto new_init = IRMutator::VisitExpr(op->initValue_);
+    auto new_type = RemapTypeViaVisitor(op->GetType());
+    expr_map_[op.get()] =
+        std::make_shared<IterArg>(op->name_hint_, std::move(new_type), std::move(new_init), op->span_);
+    pending_iter_args_.erase(op.get());
+  }
+
+  /// Use GetFieldDescriptors to find DefField VarPtr, vector<VarPtr>, and
+  /// vector<IterArgPtr> entries and pre-register their clones in expr_map_.
   template <typename StmtType>
   void PreRegisterDefFields(const StmtType& stmt) {
     constexpr auto descriptors = StmtType::GetFieldDescriptors();
@@ -251,11 +276,16 @@ class DeepCloneMutator : public IRMutator {
       for (const auto& var : desc.Get(stmt)) {
         if (var) CloneVar(var);
       }
+    } else if constexpr (std::is_same_v<FieldType, std::vector<IterArgPtr>>) {
+      CloneIterArgs(desc.Get(stmt));
     }
-    // IterArgPtr and vector<IterArgPtr> DefFields are handled by VisitExpr_(IterArgPtr)
   }
 
   std::unordered_map<const Var*, ExprPtr> expr_map_;
+  /// Cache external slots separately so GetVarMap excludes unchanged identities.
+  std::unordered_set<const WindowBuffer*> unchanged_windows_;
+  /// Discovered loop definitions not yet cloned; never includes external uses.
+  std::unordered_set<const IterArg*> pending_iter_args_;
   /// Keys present in the caller-supplied seed map; filtered out of GetVarMap()
   /// so only entries created by the clone traversal are returned.
   std::unordered_set<const Var*> seed_keys_;

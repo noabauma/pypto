@@ -13,6 +13,7 @@ from collections import Counter
 
 import pypto.language as pl
 import pytest
+from buffer_pipeline_utils import buffer_recipe_pipeline
 from pypto import DataType, ir, passes
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
@@ -55,24 +56,24 @@ class _BufferCalls(ir.IRVisitor):
         assert not isinstance(expr.type, ir.TileType)
         super().visit_expr(expr)
 
-    def visit_call(self, call):
-        assert ir.get_op_ir_stage(call.op.name) == ir.OpIRStage.Buffer
-        self.calls.append(call)
-        super().visit_call(call)
+    def visit_call(self, op):
+        assert ir.get_op_ir_stage(op.op.name) == ir.OpIRStage.Buffer
+        self.calls.append(op)
+        super().visit_call(op)
 
-    def visit_assign_stmt(self, stmt):
-        if isinstance(stmt.var.type, ir.BufferType):
-            assert isinstance(stmt.value, ir.Call)
-            assert stmt.value.op.name == ir.get_op("buffer.alloc").name
-            self.allocations.append(stmt)
-        super().visit_assign_stmt(stmt)
+    def visit_assign_stmt(self, op):
+        if isinstance(op.var.type, ir.BufferType):
+            assert isinstance(op.value, ir.Call)
+            assert op.value.op.name == ir.get_op("buffer.alloc").name
+            self.allocations.append(op)
+        super().visit_assign_stmt(op)
 
 
 def _lower(planner, enabled=True, program=StraightLine):
     with passes.PassContext([], memory_planner=planner, enable_buffer_ir=enabled):
-        manager = PassManager.get_strategy(OptimizationStrategy.Default)
-        result = manager.run_passes(program)
-    return result, manager.pass_names
+        manager = buffer_recipe_pipeline()
+        result = manager.run(program)
+    return result, manager.get_pass_names()
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
@@ -147,7 +148,7 @@ def test_default_pipeline_stays_functional_until_the_coordinated_switch(planner)
 @pytest.mark.parametrize("planner", _PLANNERS)
 def test_enabled_pipeline_roundtrip_preserves_buffer_representation(planner):
     with passes.PassContext([make_roundtrip_instrument()], memory_planner=planner, enable_buffer_ir=True):
-        result = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(StraightLine)
+        result = buffer_recipe_pipeline().run(StraightLine)
     kernel = result.get_function("kernel")
     assert kernel is not None and kernel.ir_stage == ir.FunctionIRStage.Buffer
     assert _BufferCalls(result).allocations
@@ -177,9 +178,9 @@ def test_lowering_never_falls_back_to_legacy_codegen_for_an_unimplemented_recipe
             return out
 
     with passes.PassContext([], passes.VerificationLevel.NONE, memory_planner=planner, enable_buffer_ir=True):
-        manager = PassManager.get_strategy(OptimizationStrategy.Default)
+        manager = buffer_recipe_pipeline()
         with pytest.raises(ValueError, match="no conversion recipe for 'tile.rsqrt'"):
-            manager.run_passes(ReciprocalSquareRoot)
+            manager.run(ReciprocalSquareRoot)
 
 
 @pl.program
@@ -516,7 +517,7 @@ def test_distributed_loop_carries_fail_at_lowering_boundary(planner, kind, same_
     assert ir.serialize(program) == before
 
 
-@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910B, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
     "dtype_name,mlir_type,operation",
@@ -552,7 +553,7 @@ class TypedTransfers:
 
     instrument = passes.CallbackInstrument(before_pass=before, name="CaptureTypedStorage")
     with passes.PassContext([instrument], memory_planner=planner, enable_buffer_ir=True):
-        lowered = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        lowered = buffer_recipe_pipeline().run(program)
     assert len(planned) == 1
     dtype = getattr(DataType, dtype_name)
     tile_types = [
@@ -588,10 +589,361 @@ class TypedTransfers:
         pytest.skip("PTOAS is not available")
     source, output = tmp_path / "typed.pto", tmp_path / "typed.cpp"
     source.write_text(text)
-    arch = "a2" if ascend_backend == BackendType.Ascend910B else "a5"
+    arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
     level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
     _run_ptoas(str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={level}"])
     assert output.is_file()
+
+
+@pytest.mark.parametrize(
+    "load_hint,store_hint",
+    [
+        (pl.CachePolicy.NORMAL_FIRST_VICTIM, None),
+        (pl.CachePolicy.NORMAL_PERSISTENT, None),
+        (None, pl.CachePolicy.NORMAL_FIRST_VICTIM),
+        (None, pl.CachePolicy.NORMAL_PERSISTENT),
+    ],
+)
+@pytest.mark.parametrize("force_buffer", [False, True])
+def test_buffer_selection_preserves_nondefault_cache_policy(load_hint, store_hint, force_buffer):
+    @pl.program
+    class Hinted:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, source: pl.Tensor[[16, 32], pl.FP32], output: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
+        ) -> pl.Tensor[[16, 32], pl.FP32]:
+            value = pl.load(source, [0, 0], [16, 32], cache=load_hint)
+            out = pl.store(value, [0, 0], output, cache=store_hint)
+            return out
+
+    if force_buffer:
+        with pytest.raises(ValueError, match="non-default cache requires a Buffer transfer recipe"):
+            _lower(passes.MemoryPlanner.PYPTO, program=Hinted)
+    else:
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            result = PassManager(OptimizationStrategy.Default).run_passes(Hinted)
+        kernel = result.get_function("kernel")
+        assert kernel is not None
+        assert kernel.attrs["buffer_ir_selected"] is False
+        assert kernel.ir_stage == ir.FunctionIRStage.Functional
+
+
+@pl.program
+class MixedRollout:
+    @pl.function(type=pl.FunctionType.InCore)
+    def supported(
+        self,
+        a: pl.Tensor[[16, 32], pl.FP32],
+        b: pl.Tensor[[16, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ) -> pl.Tensor[[16, 32], pl.FP32]:
+        x = pl.load(a, [0, 0], [16, 32])
+        y = pl.load(b, [0, 0], [16, 32])
+        return pl.store(pl.mul(pl.add(x, y), y), [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def unsupported(
+        self, a: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[16, 1], pl.FP32]]
+    ) -> pl.Tensor[[16, 1], pl.FP32]:
+        x = pl.load(a, [0, 0], [16, 32])
+        tmp = pl.create_tile([16, 32], pl.FP32)
+        return pl.store(pl.row_sum(x, tmp_tile=tmp), [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        a: pl.Tensor[[16, 32], pl.FP32],
+        b: pl.Tensor[[16, 32], pl.FP32],
+        scratch: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        out: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
+    ) -> pl.Tensor[[16, 1], pl.FP32]:
+        with pl.manual_scope():
+            scratch, first = pl.submit(self.supported, a, b, scratch)
+            out, second = pl.submit(self.unsupported, scratch, out, deps=[first])
+        return out
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("enabled", [None, True, False], ids=["default", "on", "off"])
+def test_default_rollout_selects_whole_kernels_and_preserves_submit(planner, enabled):
+    options = {} if enabled is None else {"enable_buffer_ir": enabled}
+    with passes.PassContext([], memory_planner=planner, **options):
+        result = PassManager(OptimizationStrategy.Default).run_passes(MixedRollout)
+    selected = result.get_function("supported")
+    unsupported = result.get_function("unsupported")
+    assert selected is not None and unsupported is not None
+    assert selected.ir_stage == (
+        ir.FunctionIRStage.Functional if enabled is False else ir.FunctionIRStage.Buffer
+    )
+    assert unsupported.ir_stage == ir.FunctionIRStage.Functional
+    submits = [
+        stmt.value
+        for stmt in statements(result)
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Submit)
+    ]
+    assert len(submits) == 2
+    assert len(submits[1].deps) == 1
+    assert submits[0].op.name == "supported"
+    assert submits[1].op.name == "unsupported"
+    for function in (selected, unsupported):
+        single = ir.Program([function], "Single", function.span)
+        text = codegen.PTOCodegen().generate(single, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+        assert "pto.tstore" in text
+    restored = ir.deserialize(ir.serialize(result))
+    ir.assert_structural_equal(result, restored, enable_auto_mapping=True)
+
+
+def test_default_rollout_without_context():
+    result = PassManager(OptimizationStrategy.Default).run_passes(StraightLine)
+    function = result.get_function("kernel")
+    assert function is not None and function.ir_stage == ir.FunctionIRStage.Buffer
+
+
+def test_selected_kernel_failure_is_not_retried_as_tile():
+    seen = []
+
+    def reject_lowering(pass_obj, program):
+        if pass_obj.get_name() == "LowerTileToBuffer":
+            seen.append(program.get_function("kernel").attrs["buffer_ir_selected"])
+            raise RuntimeError("selected Buffer compilation failed")
+
+    instrument = passes.CallbackInstrument(before_pass=reject_lowering, name="RejectSelectedBuffer")
+    with passes.PassContext([instrument]):
+        with pytest.raises(RuntimeError, match="selected Buffer compilation failed"):
+            PassManager(OptimizationStrategy.Default).run_passes(StraightLine)
+    assert seen == [True]
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_default_rollout_native_compilation(tmp_path, ascend_backend, planner):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    with passes.PassContext([], memory_planner=planner):
+        result = PassManager(OptimizationStrategy.Default).run_passes(StraightLine)
+    function = result.get_function("kernel")
+    expected = (
+        ir.FunctionIRStage.Buffer
+        if ascend_backend == BackendType.Ascend910
+        else ir.FunctionIRStage.Functional
+    )
+    assert function is not None and function.ir_stage == expected
+    assert function.attrs["buffer_ir_selected"] == (ascend_backend == BackendType.Ascend910)
+    source, output = tmp_path / "default.pto", tmp_path / "default.cpp"
+    source.write_text(
+        codegen.PTOCodegen().generate(result, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+    )
+    arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
+    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+    _run_ptoas(str(source), str(output), [f"--pto-level={level}", f"--pto-arch={arch}"])
+    assert output.is_file()
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("program", [MixedBranch, NestedBranch])
+def test_default_control_flow_selects_buffer_and_off_retains_tile(planner, program):
+    for enabled in (False, True):
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=enabled):
+            result = PassManager(OptimizationStrategy.Default).run_passes(program)
+        function = result.get_function("kernel")
+        assert function is not None
+        assert function.ir_stage == (ir.FunctionIRStage.Buffer if enabled else ir.FunctionIRStage.Functional)
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize(
+    "dtype_name,valid_shape,selected",
+    [
+        ("FP32", [16, 32], True),
+        ("FP16", [16, 32], True),
+        ("BF16", [16, 32], True),
+        ("INT32", [16, 32], True),
+        ("FP32", [13, 24], True),
+    ],
+)
+def test_default_rollout_selects_typed_transfers_and_static_partial_views(
+    planner, dtype_name, valid_shape, selected
+):
+    program = pl.parse_program(f"""
+@pl.program
+class Transfer:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, source: pl.Tensor[[16, 32], pl.{dtype_name}],
+               output: pl.Out[pl.Tensor[[16, 32], pl.{dtype_name}]]
+               ) -> pl.Tensor[[16, 32], pl.{dtype_name}]:
+        value = pl.load(source, [0, 0], [16, 32], valid_shape={valid_shape})
+        return pl.store(value, [0, 0], output)
+""")
+    with passes.PassContext([], memory_planner=planner):
+        result = PassManager(OptimizationStrategy.Default).run_passes(program)
+    function = result.get_function("kernel")
+    assert function is not None
+    assert function.attrs["buffer_ir_selected"] is selected
+    assert function.ir_stage == (ir.FunctionIRStage.Buffer if selected else ir.FunctionIRStage.Functional)
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("dtype_name", ["FP32", "INT32"])
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_explicit_store_partition_keeps_whole_kernel_on_tile(planner, dtype_name, dynamic):
+    """Route packing must retain its fourth store operand through selection.
+
+    Buffer selection previously accepted this valid rank-2 store, then lowering
+    asserted that it had only three operands. Exercise the model's narrowed
+    output partition with both constant and runtime row counts.
+    """
+    rows = "count" if dynamic else "8"
+    before = pl.parse_program(f"""
+@pl.program
+class PartitionedStore:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, source: pl.Tensor[[16, 32], pl.{dtype_name}],
+               output: pl.Out[pl.Tensor[[16, 16], pl.{dtype_name}]],
+               count: pl.Scalar[pl.INDEX]) -> pl.Tensor[[16, 16], pl.{dtype_name}]:
+        value = pl.load(source, [0, 0], [16, 32], valid_shape=[{rows}, 16])
+        pl.store(value, [0, 0], output, shapes=[{rows}, 16])
+        return output
+""")
+    outputs = []
+    for enabled in (False, True):
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=enabled):
+            after = PassManager(OptimizationStrategy.Default).run_passes(before)
+        function = after.get_function("kernel")
+        assert function is not None
+        if enabled:
+            assert function.attrs["buffer_ir_selected"] is False
+        assert function.ir_stage == ir.FunctionIRStage.Functional
+        outputs.append(function.body)
+        source = codegen.PTOCodegen().generate(after, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+        assert "pto.tstore" in source
+    ir.assert_structural_equal(*outputs, enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("op_name", ["tile.load", "tile.store", "tile.add", "tile.mul"])
+def test_call_attributes_outside_lowering_contract_keep_whole_kernel_on_tile(planner, op_name):
+    class AddAttribute(ir.IRMutator):
+        def visit_call(self, op):
+            if op.op.name == ir.get_op(op_name).name:
+                return ir.Call(op.op, op.args, op.kwargs, {"unsupported_metadata": True}, op.type, op.span)
+            return super().visit_call(op)
+
+    # Stamp physical Tile calls at the selection boundary, after the frontend
+    # tensor-to-tile rewrite has established the calls being classified.
+    with passes.PassContext([], memory_planner=planner):
+        manager = PassManager(OptimizationStrategy.Default)
+        boundary = manager.get_pass_names().index("SelectBufferIRFunctions")
+        program = StraightLine
+        for transform in manager.passes[:boundary]:
+            program = transform(program)
+    program = AddAttribute().visit_program(program)
+    outputs = []
+    for enabled in (False, True):
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=enabled):
+            result = program
+            for transform in manager.passes[boundary:]:
+                result = transform(result)
+        function = result.get_function("kernel")
+        assert function is not None
+        if enabled:
+            assert function.attrs["buffer_ir_selected"] is False
+        assert function.ir_stage == ir.FunctionIRStage.Functional
+        outputs.append(function.body)
+    ir.assert_structural_equal(*outputs, enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_gm_return_view_mismatch_keeps_whole_kernel_on_tile(tmp_path, planner):
+    @pl.program
+    class AssembleOutput:
+        @pl.function(type=pl.FunctionType.InCore)
+        def compute(
+            self,
+            source: pl.Tensor[[4, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+        ) -> pl.Tensor[[4, 16], pl.FP32]:
+            tile = pl.load(source, [0, 0], [4, 16])
+            return pl.store(tile, [0, 0], output)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            source: pl.Tensor[[4, 16], pl.FP32],
+            output: pl.Out[pl.Tensor[[2, 4, 16], pl.FP32]],
+        ) -> pl.Tensor[[2, 4, 16], pl.FP32]:
+            for index in pl.range(2):
+                chunk = pl.create_tensor([4, 16], dtype=pl.FP32)
+                chunk = self.compute(source, chunk)
+                output = pl.assemble(output, chunk, [index, 0, 0])
+            return output
+
+    outputs = []
+    for enabled in (False, True):
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=enabled):
+            result = PassManager(OptimizationStrategy.Default).run_passes(AssembleOutput)
+        function = result.get_function("compute")
+        assert function is not None
+        if enabled:
+            assert function.attrs["buffer_ir_selected"] is False
+        assert function.ir_stage == ir.FunctionIRStage.Functional
+        outputs.append(function.body)
+    ir.assert_structural_equal(*outputs, enable_auto_mapping=True)
+    single = ir.Program([function], "Compute", function.span)
+    text = codegen.PTOCodegen().generate(single, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+    assert "pto.tload" in text and "pto.tstore" in text
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    source, output = tmp_path / "assemble.pto", tmp_path / "assemble.cpp"
+    source.write_text(text)
+    level = "level2" if planner == passes.MemoryPlanner.PTOAS else "level3"
+    _run_ptoas(str(source), str(output), [f"--pto-level={level}", "--pto-arch=a2"])
+    assert output.is_file()
+
+
+def test_device_helper_callee_is_not_selected_as_a_kernel():
+    prepared = StraightLine
+    with passes.PassContext([]):
+        for transform in PassManager(OptimizationStrategy.Default).passes:
+            if transform.get_name() == "SelectBufferIRFunctions":
+                break
+            prepared = transform(prepared)
+        kernel = prepared.get_function("kernel")
+        assert kernel is not None
+        call = ir.Call(ir.GlobalVar("kernel"), kernel.params, {}, kernel.return_types[0], kernel.span)
+        caller = ir.Function(
+            "caller",
+            list(zip(kernel.params, kernel.param_directions)),
+            kernel.return_types,
+            ir.ReturnStmt([call], kernel.span),
+            kernel.span,
+            type=ir.FunctionType.InCore,
+        )
+        selected = passes.select_buffer_ir_functions()(ir.Program([kernel, caller], "Helpers", kernel.span))
+    assert all(function.attrs["buffer_ir_selected"] is False for function in selected.functions.values())
+
+
+def test_mixed_buffer_verifier_checks_unselected_function_bindings():
+    with passes.PassContext([]):
+        result = PassManager(OptimizationStrategy.Default).run_passes(MixedRollout)
+    tile_function = result.get_function("unsupported")
+    assert tile_function is not None
+    undefined = ir.Var("undefined", tile_function.params[0].type, tile_function.span)
+    malformed = ir.Function(
+        tile_function.name,
+        list(zip(tile_function.params, tile_function.param_directions)),
+        tile_function.return_types,
+        ir.ReturnStmt([undefined], tile_function.span),
+        tile_function.span,
+        type=tile_function.func_type,
+        attrs=tile_function.attrs,
+    )
+    functions = [malformed if f.name == tile_function.name else f for f in result.functions.values()]
+    mixed = ir.Program(functions, result.name, result.span)
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.BufferIR)
+    diagnostics = passes.PropertyVerifierRegistry.verify(properties, mixed)
+    assert diagnostics
+    assert any("undefined" in diagnostic.message for diagnostic in diagnostics)
 
 
 if __name__ == "__main__":

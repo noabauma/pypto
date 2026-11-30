@@ -10,10 +10,9 @@
 """Type annotation resolution for IR parsing."""
 
 import ast
-import warnings
 from collections.abc import Callable, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 from pypto.language.typing.dynamic import DynVar
 from pypto.language.typing.scalar import Scalar
@@ -21,67 +20,62 @@ from pypto.pypto_core import DataType, ir
 
 from .diagnostics import ParserError, ParserTypeError
 from .expr_evaluator import ExprEvaluator
+from .span_tracker import get_span_or_unknown
 
 
-def _warn_incomplete_fp4() -> None:
-    warnings.warn(
-        "PyPTO's FP4 support is incomplete in the current release; "
-        "use with caution. Prefer FP4E2M1X2 instead.",
-        UserWarning,
-        stacklevel=3,
+def _is_dump_call(node: object, name: str | None = None) -> TypeGuard[ast.Call]:
+    """Match private dump calls under the printer's configurable module prefix."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and (name is None or node.func.attr == name)
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "_dump"
+        and isinstance(node.func.value.value, ast.Name)
     )
 
 
-def _const_int_value(value: object) -> int | None:
-    """Extract integer value from a compile-time constant, or None."""
-    if isinstance(value, int):
-        return value
-    if isinstance(value, ir.ConstInt):
-        return value.value
-    if isinstance(value, ir.Neg) and isinstance(value.operand, ir.ConstInt):
-        return -value.operand.value
-    return None
+class _LocalDynamicSymbolRemapper(ir.IRMutator):
+    """Rebind evaluated closure dimensions without mutating shared expressions."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.bindings: dict[str, ir.Var] = {}
+        self.local_ids: set[int] = set()
 
-def _infer_implicit_tile_layout_from_shape(shape: "Sequence[ir.Expr | int]") -> "ir.TileLayout":
-    """Infer the block layout represented by omitted TileView syntax."""
-    if len(shape) != 2:
-        return ir.TileLayout.row_major
-    rows_value = _const_int_value(shape[0])
-    cols_value = _const_int_value(shape[1])
-    if rows_value is None or cols_value is None:
-        return ir.TileLayout.row_major
-    return ir.TileLayout.col_major if cols_value == 1 and rows_value > 1 else ir.TileLayout.row_major
+    def bind(self, name: str, var: ir.Var) -> None:
+        self.bindings[name] = var
+        self.local_ids.add(var.unique_id)
+
+    def visit_var(self, op: ir.Var) -> ir.Expr:
+        # A parameter can have another symbol's name as its Python alias.
+        # Already-local Vars must not be rebound through that second name.
+        if op.unique_id in self.local_ids or not isinstance(op.type, ir.ScalarType):
+            return op
+        return self.bindings.get(op.name_hint, op)
+
+    def visit_iter_arg(self, op: ir.IterArg) -> ir.Expr:
+        # DynVars create plain Vars; loop carries are already lexical bindings.
+        return op
+
+    def remap(self, expr: ir.Expr) -> ir.Expr:
+        return self.visit_expr(expr) if self.bindings else expr
 
 
 def _implicit_tile_view_defaults(
     shape: "Sequence[ir.Expr | int]",
     memory_space: "ir.MemorySpace | None" = None,
 ) -> "tuple[ir.TileLayout, ir.TileLayout, int]":
-    """Return (blayout, slayout, fractal) implicit defaults for a given shape + memory space."""
-    default_blayout = _infer_implicit_tile_layout_from_shape(shape)
-    default_slayout = ir.TileLayout.none_box
-    default_fractal = ir.TileView().fractal
-    if memory_space in (ir.MemorySpace.Mat, ir.MemorySpace.Left):
-        default_blayout = ir.TileLayout.col_major
-        default_slayout = ir.TileLayout.row_major
-    elif memory_space == ir.MemorySpace.Right:
-        default_slayout = ir.TileLayout.col_major
-    elif memory_space == ir.MemorySpace.Acc:
-        default_blayout = ir.TileLayout.col_major
-        default_slayout = ir.TileLayout.row_major
-        default_fractal = 1024
-    elif memory_space == ir.MemorySpace.LeftScale:
-        # ISA TileLeftScale: RowMajor / RowMajor, MX scale fractal size 32.
-        default_blayout = ir.TileLayout.row_major
-        default_slayout = ir.TileLayout.row_major
-        default_fractal = 32
-    elif memory_space == ir.MemorySpace.RightScale:
-        # ISA TileRightScale: ColMajor / ColMajor, MX scale fractal size 32.
-        default_blayout = ir.TileLayout.col_major
-        default_slayout = ir.TileLayout.col_major
-        default_fractal = 32
-    return default_blayout, default_slayout, default_fractal
+    """Return (blayout, slayout, fractal) implicit defaults for a given shape + memory space.
+
+    Thin alias over the shared table
+    (``pypto.language.typing.type_utils.implicit_tile_view_defaults``) — the
+    tracing frontend's annotation funnel materializes the same defaults, so
+    the table must have exactly one definition.
+    """
+    from pypto.language.typing.type_utils import implicit_tile_view_defaults  # noqa: PLC0415
+
+    return implicit_tile_view_defaults(shape, memory_space)
 
 
 if TYPE_CHECKING:
@@ -138,6 +132,8 @@ _MARKER_TYPE_GETTERS: dict[str, Callable[[], ir.Type]] = {
     "PrefetchAsyncContext": ir.PrefetchAsyncContextType.get,
     "AsyncEventType": ir.AsyncEventType.get,
     "AsyncEvent": ir.AsyncEventType.get,
+    "SqueezeStore": ir.RegType.ureg,
+    "SqueezeStoreType": ir.RegType.ureg,
     "AsyncSessionType": ir.AsyncSessionType.get,
     "AsyncSession": ir.AsyncSessionType.get,
     "CommCtxType": ir.CommCtxType.get,
@@ -151,6 +147,7 @@ _TYPE_KIND_NAMES: dict[type, str] = {
     ir.TileType: "Tile",
     ir.ScalarType: "Scalar",
     ir.ArrayType: "Array",
+    ir.RegType: "Reg",
 }
 
 
@@ -175,8 +172,10 @@ class TypeResolver:
     """Resolves Python type annotations to IR types."""
 
     _DTYPE_MAP: dict[str, DataType] = {
-        "FP4": DataType.FP4,
         "FP4E2M1X2": DataType.FP4E2M1X2,
+        "FP4E1M2X2": DataType.FP4E1M2X2,
+        "fp4e2m1x2": DataType.FP4E2M1X2,
+        "fp4e1m2x2": DataType.FP4E1M2X2,
         "FP8E4M3FN": DataType.FP8E4M3FN,
         "FP8E5M2": DataType.FP8E5M2,
         "FP8E8M0": DataType.FP8E8M0,
@@ -211,6 +210,7 @@ class TypeResolver:
         "NZ": ir.TensorLayout.NZ,
         "MX_A_ZZ": ir.TensorLayout.MX_A_ZZ,
         "MX_B_NN": ir.TensorLayout.MX_B_NN,
+        "MX_A_ND": ir.TensorLayout.MX_A_ND,
     }
 
     _MEMORY_SPACE_MAP: dict[str, "ir.MemorySpace"] = {
@@ -223,6 +223,7 @@ class TypeResolver:
         "Bias": ir.MemorySpace.Bias,
         "LeftScale": ir.MemorySpace.LeftScale,
         "RightScale": ir.MemorySpace.RightScale,
+        "Scaling": ir.MemorySpace.Scaling,
         # Must mirror MemorySpaceToString (src/ir/memref.cpp) exactly: any name the
         # printer can emit has to parse back, or the round trip loses the space.
         "ScalarLocal": ir.MemorySpace.ScalarLocal,
@@ -248,7 +249,8 @@ class TypeResolver:
                 ensuring the same DynVar produces the same ir.Var across functions
                 in a program.
             parse_expression: Optional callback to the enclosing parser's full
-                expression parser. When set, TileView/TensorView fields accept any
+                expression parser. Restores recorded calls in shape dimensions
+                without repeating type inference. TileView/TensorView fields accept any
                 index expression the DSL itself can parse (matching what the C++
                 ``ir.TileView`` constructor accepts), not just integer constants
                 and bare names.
@@ -257,6 +259,7 @@ class TypeResolver:
         self.scope_lookup = scope_lookup
         self.span_tracker = span_tracker
         self._dyn_var_cache: dict[str, ir.Var] = dyn_var_cache if dyn_var_cache is not None else {}
+        self._local_dynamic_symbols = _LocalDynamicSymbolRemapper()
         self._parse_expression = parse_expression
         self._window_buffers: dict[str | int, tuple[str, ir.WindowBuffer]] = {}
         self._window_buffer_nodes: dict[str | int, ast.Call] = {}
@@ -311,7 +314,15 @@ class TypeResolver:
             )
         fields: dict[str, ast.expr] = dict(zip(("key", "base", "size"), node.args))
         for keyword in node.keywords:
-            if keyword.arg not in {"key", "base", "size", "load_from_host", "store_to_host"}:
+            if keyword.arg not in {
+                "key",
+                "base",
+                "size",
+                "load_from_host",
+                "store_to_host",
+                "memory_source",
+                "init",
+            }:
                 raise ParserTypeError("Unknown window_buffer keyword", span=self._get_span(keyword))
             if keyword.arg in fields:
                 raise ParserTypeError(
@@ -335,6 +346,19 @@ class TypeResolver:
                 f"Conflicting window_buffer descriptors for ID {identifier}", span=self._get_span(node)
             )
         self._window_buffer_nodes[identifier] = node
+
+    @staticmethod
+    def _resolve_window_source(fields: dict[str, ast.expr], span: ir.Span) -> tuple[str, str]:
+        """Validate physical backing and the optional runtime initialization key."""
+        source_node = fields.get("memory_source", ast.Constant(value="device"))
+        if not isinstance(source_node, ast.Constant) or source_node.value not in ("device", "host"):
+            raise ParserTypeError("window_buffer memory_source must be 'device' or 'host'", span=span)
+        init_node = fields.get("init", ast.Constant(value=""))
+        if not isinstance(init_node, ast.Constant) or not isinstance(init_node.value, str):
+            raise ParserTypeError("window_buffer init must be a string", span=span)
+        if init_node.value and source_node.value != "host":
+            raise ParserTypeError("window_buffer init requires memory_source='host'", span=span)
+        return source_node.value, init_node.value
 
     def resolve_window_buffer(self, node: ast.expr) -> ir.WindowBuffer:
         """Intern a printed window descriptor, preserving shared object identity."""
@@ -378,9 +402,45 @@ class TypeResolver:
         if _is_pl_yield_call(size_node):
             raise ParserTypeError("window_buffer size cannot contain pl.yield_()", span=span)
         size = self._parse_expression(size_node)
-        window = ir.WindowBuffer(base, size, flags["load_from_host"], flags["store_to_host"], span)
+        memory_source, init = self._resolve_window_source(fields, span)
+        window = ir.WindowBuffer(
+            base,
+            size,
+            flags["load_from_host"],
+            flags["store_to_host"],
+            span,
+            memory_source,
+            init,
+        )
         self._window_buffers[identifier] = (signature, window)
         return window
+
+    def bind_local_dynamic_symbol(self, name: str, var: ir.Var) -> None:
+        """Shadow a dimension for this function without rebinding the shared cache."""
+        # Only the shadowed key is local. New unrelated symbols must still enter
+        # the shared backing cache so later functions resolve the same identity.
+        self._local_dynamic_symbols.bind(name, var)
+
+    def get_dynamic_symbol(self, name: str) -> ir.Var | None:
+        """Look up the effective symbol, preferring this function's override."""
+        return self._local_dynamic_symbols.bindings.get(name, self._dyn_var_cache.get(name))
+
+    def _resolve_dynamic_symbol(self, value: DynVar, span: ir.Span) -> ir.Var:
+        local = self._local_dynamic_symbols.bindings.get(value.name)
+        if local is not None:
+            return local
+        cached = self._dyn_var_cache.get(value.name)
+        if cached is None:
+            cached = value._ir_var
+            if cached is None:
+                cached = ir.Var(value.name, ir.ScalarType(DataType.INDEX), span)
+            self._dyn_var_cache[value.name] = cached
+        # Unshadowed aliases may safely share the program symbol. Keep unwrap()
+        # consistent with their annotation, so subsequent arithmetic uses it too.
+        # The local-override path above must never write into a shared DynVar.
+        value._ir_var = cached
+        value.expr = cached
+        return cached
 
     def resolve_param_type(self, type_node: ast.expr) -> "tuple[ir.Type, ir.ParamDirection]":
         """Resolve AST type annotation to (ir.Type, ParamDirection) for function parameters.
@@ -453,7 +513,7 @@ class TypeResolver:
         Returns:
             Type name string if recognized, None otherwise
         """
-        valid = ("Tensor", "Tile", "Scalar", "Array", "Tuple", "DistributedTensor")
+        valid = ("Tensor", "Tile", "Scalar", "Array", "Reg", "Tuple", "DistributedTensor")
         if isinstance(node, ast.Attribute) and node.attr in valid:
             return node.attr
         if isinstance(node, ast.Name) and node.id in valid:
@@ -521,7 +581,12 @@ class TypeResolver:
             and node.value.attr == "_dump"
             and isinstance(node.value.value, ast.Name)
         ):
-            getters = {"WindowBuffer": ir.WindowBufferType.get, "Unknown": ir.UnknownType}
+            getters = {
+                "WindowBuffer": ir.WindowBufferType.get,
+                "Unknown": ir.UnknownType,
+                "UReg": ir.RegType.ureg,
+                "SqueezeStore": ir.RegType.ureg,
+            }
             getter = getters.get(node.attr)
             return getter() if getter is not None else None
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
@@ -570,6 +635,42 @@ class TypeResolver:
         if type_name == "Scalar":
             dtype = self.resolve_dtype(slice_value)
             return ir.ScalarType(dtype)
+
+        if type_name == "Reg":
+            if not isinstance(slice_value, ast.Tuple) or len(slice_value.elts) not in (2, 3):
+                raise ParserTypeError(
+                    "Reg requires [lanes, dtype, optional kind]", span=self._get_span(value)
+                )
+            shape_node, dtype_node = slice_value.elts[:2]
+            success, shape = self.expr_evaluator.try_eval_expr(shape_node)
+            if not success or not isinstance(shape, int) or isinstance(shape, bool):
+                raise ParserTypeError(
+                    "Reg lanes must be a static positive integer", span=self._get_span(shape_node)
+                )
+            kind = ir.RegKind.VecReg
+            if len(slice_value.elts) == 3:
+                kind_node = slice_value.elts[2]
+                # Canonical printer output resolves without a captured `pl`
+                # module, just like builtin dtype spellings. Aliases still use
+                # the compile-time evaluator rather than accepting arbitrary ints.
+                owner = kind_node.value if isinstance(kind_node, ast.Attribute) else None
+                is_reg_kind = (isinstance(owner, ast.Name) and owner.id == "RegKind") or (
+                    isinstance(owner, ast.Attribute) and owner.attr == "RegKind"
+                )
+                if (
+                    isinstance(kind_node, ast.Attribute)
+                    and is_reg_kind
+                    and kind_node.attr in ("VecReg", "MaskReg", "UReg")
+                ):
+                    kind = getattr(ir.RegKind, kind_node.attr)
+                else:
+                    success, resolved_kind = self.expr_evaluator.try_eval_expr(kind_node)
+                    if not success or not isinstance(resolved_kind, ir.RegKind):
+                        raise ParserTypeError("Reg kind must be a RegKind", span=self._get_span(kind_node))
+                    kind = resolved_kind
+            if kind == ir.RegKind.UReg:
+                raise ParserTypeError("UReg has no lanes or dtype", span=self._get_span(value))
+            return ir.RegType(shape, self.resolve_dtype(dtype_node), kind)
 
         if type_name == "Array":
             # pl.Array[N, dtype] — N is an int literal, dtype is a DataType ref.
@@ -866,6 +967,7 @@ class TypeResolver:
             return None
         span = self._get_span(node)
 
+        inline = None
         # Two spellings reach here: a reference to a declared variable, and the
         # inline `pl.MemRef("name", slots=N)[k]` the printer emits for a dump.
         if isinstance(node.value, ast.Name):
@@ -905,6 +1007,8 @@ class TypeResolver:
                 span=span,
                 hint=f"Subscript within [0, {slot_count}), or declare more slots",
             )
+        if inline is not None:
+            return ir.MemRef(inline.base_, 0, 0, span, is_pinned=True, slots=slot_count, slot=index)
         return self._make_declared_memref(decl_name, span, slots=slot_count, slot=index)
 
     def _resolve_slot_of_resolved_memref(
@@ -1076,7 +1180,7 @@ class TypeResolver:
         slice_value = subscript_node.slice
         elts = slice_value.elts if isinstance(slice_value, ast.Tuple) else [slice_value]
 
-        types = []
+        types: list[ir.Type] = []
         for elt in elts:
             resolved = self.resolve_type(elt)
             if isinstance(resolved, list):
@@ -1190,9 +1294,8 @@ class TypeResolver:
     def _resolve_tuple_subscript_type(self, subscript_node: ast.Subscript) -> ir.TupleType:
         """Resolve pl.Tuple[T1, T2, ...] or pl.Tuple[()] annotation to ir.TupleType."""
         slice_value = subscript_node.slice
-        # Handle empty tuple: pl.Tuple[()]
-        if isinstance(slice_value, ast.Constant) and slice_value.value == ():
-            return ir.TupleType([])
+        # Handle empty tuple: pl.Tuple[()] — in parsed source ``()`` is always an
+        # ast.Tuple with zero elements, never an ast.Constant.
         if isinstance(slice_value, ast.Tuple) and len(slice_value.elts) == 0:
             return ir.TupleType([])
         elts = slice_value.elts if isinstance(slice_value, ast.Tuple) else [slice_value]
@@ -1284,18 +1387,11 @@ class TypeResolver:
             )
 
         dims: list[int | ir.Expr] = []
-        for i, elem in enumerate(value):
+        for i, elem in enumerate(cast("Sequence[Any]", value)):
             if isinstance(elem, int):
                 dims.append(elem)
             elif isinstance(elem, DynVar):
-                if elem._ir_var is None:
-                    name = elem.name
-                    if name not in self._dyn_var_cache:
-                        self._dyn_var_cache[name] = ir.Var(name, ir.ScalarType(DataType.INDEX), span)
-                    elem._ir_var = self._dyn_var_cache[name]
-                elif elem.name not in self._dyn_var_cache:
-                    self._dyn_var_cache[elem.name] = elem._ir_var
-                dims.append(elem._ir_var)
+                dims.append(self._validate_dim_value(elem, source_name, span))
             else:
                 raise ParserTypeError(
                     f"Shape '{source_name}' element {i} must be int or pl.dynamic(), "
@@ -1318,25 +1414,24 @@ class TypeResolver:
         if isinstance(value, int):
             return value
         if isinstance(value, DynVar):
-            if value._ir_var is None:
-                name = value.name
-                if name not in self._dyn_var_cache:
-                    self._dyn_var_cache[name] = ir.Var(name, ir.ScalarType(DataType.INDEX), span)
-                value._ir_var = self._dyn_var_cache[name]
-            elif value.name not in self._dyn_var_cache:
-                self._dyn_var_cache[value.name] = value._ir_var
-            return value._ir_var
+            # Closure containers can retain the original DynVar after a scalar
+            # parameter shadows it. Resolve that alias through the local cache
+            # without rebinding the shared closure object to this function.
+            return self._resolve_dynamic_symbol(value, span)
         if isinstance(value, Scalar) and not value._annotation_only and value.expr is not None:
             # Composite shape dim (e.g. `m + 0`, `pl.const(32, pl.INT64) * 2`)
-            # evaluated through DSL operator overloading — keep the IR tree
-            # as-is, without constant folding, so print->parse round-trips.
+            # evaluated through DSL operator overloading — preserve the IR
+            # structure without constant folding, so print->parse round-trips.
             expr_type = value.expr.type
             if not (isinstance(expr_type, ir.ScalarType) and expr_type.dtype.is_int()):
                 raise ParserTypeError(
                     f"Shape dimension '{source_name}' must be integer-typed, got {expr_type}",
                     span=span,
                 )
-            return value.expr
+            # Arithmetic on a DynVar retained in a closure container bypasses
+            # the bare-DynVar path above. Rewrite only this function's shadows
+            # inside the evaluated tree; do not fold or mutate the shared tree.
+            return self._local_dynamic_symbols.remap(value.expr)
         raise ParserTypeError(
             f"Shape variable '{source_name}' must be int or pl.dynamic(), got {type(value).__name__}",
             span=span,
@@ -1422,24 +1517,51 @@ class TypeResolver:
     def _rebuild_composite_dim(self, node: ast.expr) -> ir.Expr | None:
         """Rebuild a composite shape dimension as an IR expression, no folding.
 
-        Handles int literals, names (closure/scope), ``pl.const(value, dtype)``
-        and arithmetic/bitwise integer binary operators over those.
+        Handles int literals, names (closure/scope), ``pl.const(value, dtype)``,
+        ``pl.tensor.dim`` reads, recorded calls, and arithmetic/bitwise integer
+        binary operators over those.
         Returns None for any other form.
         """
         span = self._get_span(node)
         if isinstance(node, ast.Constant) and isinstance(node.value, int):
             return ir.ConstInt(node.value, DataType.INDEX, span)
+        if (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, int)
+        ):
+            return ir.ConstInt(-node.operand.value, DataType.INDEX, span)
         if isinstance(node, ast.Name):
             resolved = self._resolve_shape_dim(node)
             return ir.ConstInt(resolved, DataType.INDEX, span) if isinstance(resolved, int) else resolved
         if self._is_pl_const_call(node):
             call = cast(ast.Call, node)
-            if (
-                len(call.args) == 2
-                and isinstance(call.args[0], ast.Constant)
-                and isinstance(call.args[0].value, int)
-            ):
-                return ir.ConstInt(call.args[0].value, self.resolve_dtype(call.args[1]), span)
+            if len(call.args) == 2:
+                value = self._rebuild_composite_dim(call.args[0])
+                if isinstance(value, ir.ConstInt):
+                    return ir.ConstInt(value.value, self.resolve_dtype(call.args[1]), span)
+        if _is_dump_call(node, "call") and self._parse_expression is not None:
+            # Storage operands make even tensor.dim print as a recorded call.
+            # Restore its exact result type and metadata through the existing
+            # parser; ordinary calls retain the non-folding shape path below.
+            result = self._parse_expression(node)
+            if not _is_index_expr_type(result.type):
+                raise ParserTypeError(
+                    f"Shape dimension must be an integer scalar, got {result.type}: {ast.unparse(node)}",
+                    span=span,
+                )
+            return result
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "dim"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "tensor"
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "pl"
+        ):
+            return self._rebuild_tensor_dim(node)
         if isinstance(node, ast.BinOp) and type(node.op) in self._SHAPE_BINOPS:
             lhs = self._rebuild_composite_dim(node.left)
             rhs = self._rebuild_composite_dim(node.right)
@@ -1448,11 +1570,30 @@ class TypeResolver:
             return getattr(ir, self._SHAPE_BINOPS[type(node.op)])(lhs, rhs, span)
         return None
 
+    def _rebuild_tensor_dim(self, call: ast.Call) -> ir.Expr | None:
+        """Rebuild a pure dimension read with positional or keyword operands."""
+        if len(call.args) > 2 or self.scope_lookup is None:
+            return None
+        operands: dict[str, ast.expr] = dict(zip(("tensor", "axis"), call.args))
+        for keyword in call.keywords:
+            if keyword.arg not in {"tensor", "axis"} or keyword.arg in operands:
+                return None
+            operands[keyword.arg] = keyword.value
+        tensor_node = operands.get("tensor")
+        axis_node = operands.get("axis")
+        if not isinstance(tensor_node, ast.Name) or axis_node is None:
+            return None
+        # Reconstruct only this pure read, without evaluating arbitrary calls
+        # or applying the statement parser's dynamic-symbol fold.
+        tensor = self.scope_lookup(tensor_node.id)
+        axis = self._rebuild_composite_dim(axis_node)
+        if isinstance(tensor, ir.Expr) and isinstance(axis, ir.ConstInt):
+            return ir.create_op_call("tensor.dim", [tensor, axis], self._get_span(call))
+        return None
+
     def _get_span(self, node: ast.AST) -> ir.Span:
         """Get span for an AST node, falling back to unknown."""
-        if self.span_tracker is not None:
-            return self.span_tracker.get_span(node)
-        return ir.Span.unknown()
+        return get_span_or_unknown(self.span_tracker, node)
 
     def _resolve_shape_dim(self, name_node: ast.Name) -> int | ir.Expr:
         """Resolve a variable name used as a shape dimension.
@@ -1523,9 +1664,17 @@ class TypeResolver:
         if isinstance(dtype_node, ast.Attribute):
             dtype_name = dtype_node.attr
             if dtype_name in self._DTYPE_MAP:
-                if dtype_name == "FP4":
-                    _warn_incomplete_fp4()
                 return self._DTYPE_MAP[dtype_name]
+
+            if (
+                dtype_name == "dtype"
+                and isinstance(dtype_node.value, ast.Name)
+                and self.scope_lookup is not None
+            ):
+                tensor = self.scope_lookup(dtype_node.value.id)
+                tensor_type = getattr(tensor, "type", None)
+                if isinstance(tensor_type, (ir.TensorType, ir.TileType)):
+                    return tensor_type.dtype
 
             # Distinguish DataType.UNKNOWN from pl.UNKNOWN for error message quality
             if isinstance(dtype_node.value, ast.Name) and dtype_node.value.id == "DataType":
@@ -1547,8 +1696,6 @@ class TypeResolver:
         if isinstance(dtype_node, ast.Name):
             dtype_name = dtype_node.id
             if dtype_name in self._DTYPE_MAP:
-                if dtype_name == "FP4":
-                    _warn_incomplete_fp4()
                 return self._DTYPE_MAP[dtype_name]
 
             # Try evaluating via ExprEvaluator for DataType values from closure
@@ -1690,6 +1837,8 @@ class TypeResolver:
         inferred_type: ir.Type,
         var_name: str,
         span: ir.Span | None,
+        *,
+        _visited: dict[tuple[int, int], tuple[ir.Type, ir.Type]] | None = None,
     ) -> None:
         """Validate that a user-written type annotation is consistent with the inferred type.
 
@@ -1701,12 +1850,20 @@ class TypeResolver:
             inferred_type: Type inferred from the RHS expression
             var_name: Variable name for error messages
             span: Source span for error location
+            _visited: Internal memo retaining type pairs while traversing tuple DAGs
 
         Raises:
             ParserTypeError: If the annotation contradicts the inferred type
         """
         if isinstance(inferred_type, ir.UnknownType):
             return
+
+        if _visited is None:
+            _visited = {}
+        key = (id(annotation_type), id(inferred_type))
+        if key in _visited:
+            return
+        _visited[key] = (annotation_type, inferred_type)
 
         ann_kind = type(annotation_type)
         inf_kind = type(inferred_type)
@@ -1719,6 +1876,20 @@ class TypeResolver:
                 span=span,
                 hint=f"Change annotation to: {ir.python_print_type(inferred_type)}",
             )
+
+        if isinstance(annotation_type, ir.TupleType) and isinstance(inferred_type, ir.TupleType):
+            if len(annotation_type.types) != len(inferred_type.types):
+                raise ParserTypeError(
+                    f"Type annotation for '{var_name}' has {len(annotation_type.types)} tuple elements "
+                    f"but expression has {len(inferred_type.types)}",
+                    span=span,
+                    hint=f"Change annotation to: {ir.python_print_type(inferred_type)}",
+                )
+            for index, (ann, inf) in enumerate(zip(annotation_type.types, inferred_type.types)):
+                self.validate_annotation_consistency(
+                    ann, inf, f"{var_name}[{index}]", span, _visited=_visited
+                )
+            return
 
         # Check dtype for types that expose it (ScalarType and ShapedType)
         self._check_dtype_consistency(annotation_type, inferred_type, var_name, span)
@@ -2026,7 +2197,7 @@ class TypeResolver:
 
     def _tile_shape_to_expr_list(self, shape: "Sequence[int | ir.Expr]") -> "list[ir.Expr]":
         """Convert a tile shape (list of int or Expr) to a list of Expr for TileView.valid_shape."""
-        result = []
+        result: list[ir.Expr] = []
         for dim in shape:
             if isinstance(dim, int):
                 result.append(ir.ConstInt(dim, DataType.INDEX, ir.Span.unknown()))
@@ -2053,7 +2224,11 @@ class TypeResolver:
         attribute access, etc.) fall through to the same expression parser
         that the DSL uses everywhere else.
         """
-        val = self._try_resolve_int(node)
+        typed = self._contains_pl_const(node)
+        rebuilt = self._rebuild_composite_dim(node) if typed else None
+        if rebuilt is not None:
+            return rebuilt
+        val = None if typed else self._try_resolve_int(node)
         if val is not None:
             return ir.ConstInt(val, DataType.INDEX, self._get_span(node))
         if isinstance(node, ast.Name):
@@ -2067,15 +2242,7 @@ class TypeResolver:
             if name in self.expr_evaluator.closure_vars:
                 value = self.expr_evaluator.closure_vars[name]
                 if isinstance(value, DynVar):
-                    if value._ir_var is None:
-                        if value.name not in self._dyn_var_cache:
-                            self._dyn_var_cache[value.name] = ir.Var(
-                                value.name, ir.ScalarType(DataType.INDEX), self._get_span(node)
-                            )
-                        value._ir_var = self._dyn_var_cache[value.name]
-                    elif value.name not in self._dyn_var_cache:
-                        self._dyn_var_cache[value.name] = value._ir_var
-                    return value._ir_var
+                    return self._resolve_dynamic_symbol(value, self._get_span(node))
                 if isinstance(value, int):
                     return ir.ConstInt(value, DataType.INDEX, self._get_span(node))
                 raise ParserTypeError(
@@ -2086,9 +2253,11 @@ class TypeResolver:
             # Auto-create a dynamic variable for unknown names to support roundtrip with dynamic shapes.
             # When re-parsing printed IR, dynamic vars like M, N are defined as pl.dynamic() at module
             # scope but may not be captured in closure_vars from the decorator frame.
-            if name not in self._dyn_var_cache:
-                self._dyn_var_cache[name] = ir.Var(name, ir.ScalarType(DataType.INDEX), self._get_span(node))
-            return self._dyn_var_cache[name]
+            cached = self.get_dynamic_symbol(name)
+            if cached is None:
+                cached = ir.Var(name, ir.ScalarType(DataType.INDEX), self._get_span(node))
+                self._dyn_var_cache[name] = cached
+            return cached
         if self._parse_expression is not None:
             # Pre-flight: pl.yield_() emits an ir.YieldStmt to the builder as a side
             # effect during parsing. Type-annotation parsing must stay pure, so reject
@@ -2105,8 +2274,10 @@ class TypeResolver:
             # Backstop: the delegated parser may still return non-Expr (e.g. None)
             # or non-index expressions (e.g. pl.tile.create(...) returns a Tile).
             # The C++ TileView contract is index expressions only.
-            if not isinstance(result, ir.Expr) or not _is_index_expr_type(result.type):
-                got = type(result).__name__ if not isinstance(result, ir.Expr) else type(result.type).__name__
+            # The isinstance pair is a deliberate backstop: the delegated parser's
+            # declared return type is a lie for a few DSL constructors.
+            if not isinstance(result, ir.Expr) or not _is_index_expr_type(result.type):  # pyright: ignore[reportUnnecessaryIsInstance]
+                got = type(result).__name__ if not isinstance(result, ir.Expr) else type(result.type).__name__  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ParserTypeError(
                     f"TileView field must be an index expression, got {got}: {ast.unparse(node)}",
                     span=self._get_span(node),
@@ -2161,13 +2332,18 @@ class TypeResolver:
         compact_modes = {
             "null": ir.CompactMode.null,
             "normal": ir.CompactMode.normal,
+            "row_plus_one": ir.CompactMode.row_plus_one,
         }
         if isinstance(node, ast.Attribute) and node.attr in compact_modes:
             return compact_modes[node.attr]
+        if isinstance(node, ast.Name):
+            success, value = self.expr_evaluator.try_eval_expr(node)
+            if success and isinstance(value, ir.CompactMode):
+                return value
         raise ParserTypeError(
             f"Unknown CompactMode value: {ast.unparse(node)}",
             span=self._get_span(node),
-            hint="Use pl.CompactMode.null or pl.CompactMode.normal",
+            hint="Use pl.CompactMode.null, pl.CompactMode.normal, or pl.CompactMode.row_plus_one",
         )
 
     @staticmethod
@@ -2236,6 +2412,12 @@ class TypeResolver:
         # multi-slot declaration so the dump reparses.
         if len(node.args) == 1 and all(kw.arg == "slots" for kw in node.keywords):
             name_node = node.args[0]
+            if isinstance(name_node, ast.Name) and self.scope_lookup is not None:
+                base = self.scope_lookup(name_node.id)
+                if isinstance(base, ir.Var) and isinstance(base.type, ir.PtrType):
+                    return ir.MemRef(
+                        base, 0, 0, span, is_pinned=True, slots=self._resolve_slots_kwarg(node, span)
+                    )
             if not (
                 isinstance(name_node, ast.Constant) and isinstance(name_node.value, str) and name_node.value
             ):
@@ -2352,9 +2534,13 @@ class TypeResolver:
 
     def _resolve_memref_byte_offset(self, node: ast.expr) -> "ir.Expr":
         """Resolve a MemRef byte_offset to an IR expression (int, variable, or arithmetic)."""
+        # Runtime pl.const returns a Python number. Rebuild explicitly typed
+        # offsets from syntax before constant evaluation loses their dtype.
+        if self._contains_pl_const(node):
+            return self._parse_tileview_expr(node)
         value = self._try_resolve_int(node)
         if value is not None:
-            return ir.ConstInt(value, DataType.INDEX, self._get_span(node))
+            return ir.ConstInt(value, DataType.INT64, self._get_span(node))
 
         # Try resolving as a variable reference (for symbolic offsets)
         if isinstance(node, ast.Name) and self.scope_lookup is not None:

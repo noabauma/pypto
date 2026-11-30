@@ -11,27 +11,31 @@
 
 import logging
 import os
+import re
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from functools import cache, lru_cache
 from pathlib import Path
 from time import perf_counter_ns
-from typing import Any
+from typing import Any, cast
 
+from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._cache_config import CacheConfig, record_bypass, record_stats, time_stage
+from pypto._environment import default_output_root
 from pypto._identity import digest_record, fingerprint_extra_sources
 from pypto.pypto_core import DataType
 
-from ._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
+from ._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind, check_directory
 from ._toolchain import capture_toolchain
 from .artifact_cache import ArtifactLookup, ArtifactStore, BuildFailure, LookupStatus
 from .cache import CacheKey
 
 logger = logging.getLogger(__name__)
+_MAX_READY_CANDIDATES = 32
 _count_initial_lookup: ContextVar[bool] = ContextVar("jit_count_initial_lookup", default=False)
 
 
@@ -62,7 +66,7 @@ def _record(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
         return (type(value).__qualname__, {f.name: _record(getattr(value, f.name)) for f in fields(value)})
     if type(value) in (list, tuple, CacheKey):
-        return tuple(_record(item) for item in value)
+        return tuple(_record(item) for item in cast("Sequence[Any]", value))
     # nanobind enum types do not derive from Python's enum.Enum.
     if type(value).__module__.startswith("pypto.pypto_core") and isinstance(
         getattr(value, "name", None), str
@@ -93,6 +97,70 @@ class JITArtifactStore(ArtifactStore):
             _count_initial_lookup.set(False)
             _event(result.status)
         return result
+
+    def lookup_ready(self, key: ArtifactKey, generated: ArtifactSpec) -> ArtifactLookup:
+        """Use a GENERATED hint first, then published READY metadata if needed.
+
+        Hints only select a slot. The selected READY payload is fully validated
+        before it can be used; no cached Python is executed.
+        """
+        from pypto.runtime._prebuilt import ready_spec  # noqa: PLC0415
+
+        first = ArtifactLookup(LookupStatus.MISS)
+        try:
+            spec = ready_spec(self._slot(key, generated), generated, metadata_only=True)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, UnicodeError):
+            pass
+        else:
+            first = self.lookup(key, spec)
+            if first.handle is not None:
+                return first
+        fallback = self._lookup_ready_candidates(key, generated)
+        return first if fallback.status is LookupStatus.MISS else fallback
+
+    def _lookup_ready_candidates(self, key: ArtifactKey, generated: ArtifactSpec) -> ArtifactLookup:
+        """Find an orphan READY stage within one exact artifact key, without writes."""
+        from pypto.runtime._prebuilt import ready_spec  # noqa: PLC0415
+
+        parent = self._slot(key, generated).parent.parent
+        try:
+            check_directory(parent)
+            with os.scandir(parent) as entries:
+                candidates: list[str] = []
+                for entry in entries:
+                    if re.fullmatch(r"[0-9a-f]{64}", entry.name) and entry.is_dir(follow_symlinks=False):
+                        candidates.append(entry.name)
+                        if len(candidates) > _MAX_READY_CANDIDATES:
+                            return ArtifactLookup(
+                                LookupStatus.INVALID, reason=f"Too many READY candidates under {parent}"
+                            )
+        except FileNotFoundError:
+            return ArtifactLookup(LookupStatus.MISS)
+        except ValueError as exc:
+            return ArtifactLookup(LookupStatus.INVALID, reason=str(exc))
+        except OSError as exc:
+            return ArtifactLookup(LookupStatus.STORAGE_ERROR, reason=str(exc))
+        hit: ArtifactLookup | None = None
+        failure = ArtifactLookup(LookupStatus.MISS)
+        for digest in sorted(candidates):
+            directory = parent / digest / ArtifactState.BINARY_READY.value
+            try:
+                check_directory(directory)
+                spec = ready_spec(directory, generated, metadata_only=True)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, UnicodeError):
+                continue
+            if spec.digest != digest:
+                continue
+            candidate = self.lookup(key, spec)
+            if candidate.handle is not None:
+                if hit is not None:
+                    return ArtifactLookup(
+                        LookupStatus.INVALID, reason=f"Ambiguous READY stages under {parent}"
+                    )
+                hit = candidate
+            elif candidate.status is not LookupStatus.MISS:
+                failure = candidate
+        return hit if hit is not None else failure
 
     def get_or_build(self, key: ArtifactKey, spec: ArtifactSpec, builder: Callable[[Path], Any]) -> Any:
         binary = spec.state is ArtifactState.BINARY_READY
@@ -158,6 +226,8 @@ def resolve_persistent(
     platform: str,
     runtime_name: str,
     distributed: bool,
+    contract: ArtifactExecutionMode = ArtifactExecutionMode.PROGRAM,
+    lookup_only: bool = False,
 ) -> Any:
     """Capture identity before object lookup; keep policy out of content keys."""
     from pypto.runtime._artifact_runtime import bind_artifact, restore_artifact  # noqa: PLC0415
@@ -169,21 +239,29 @@ def resolve_persistent(
         identity = capture_toolchain(platform, runtime_name)
         extra = fingerprint_extra_sources(config.extra_source_paths, config.extra_fingerprint)
     if not identity.usable or extra.digest is None:
+        if lookup_only:
+            raise RuntimeError("Kernel capture requires a prepared specialization with usable cache identity")
         reason = extra.failure or "; ".join(f"{f.component}: {f.reason}" for f in identity.failures)
         _bypass(reason)
         return build()
+    specialization: str | None = None
+    specialization_failure: str | None = None
     with time_stage("lookup_ns"):
         kind = BuildKind.DISTRIBUTED if distributed else BuildKind.SINGLE_CHIP
         source_before = source()
         try:
             specialization = _specialization_digest(object_key)
         except Exception as exc:
-            identity_failure = f"Specialization identity unavailable: {exc}"
-        else:
-            identity_failure = None
-    if identity_failure is not None:
-        _bypass(identity_failure)
+            specialization_failure = f"Specialization identity unavailable: {exc}"
+    if specialization_failure is not None:
+        if lookup_only:
+            raise RuntimeError("Kernel capture requires a prepared specialization with usable cache identity")
+        # Same fallback as an unusable toolchain identity above: record the
+        # bypass and fall back to a plain, uncached build. Outside the timing
+        # block, so the uncached build is not charged to lookup_ns.
+        _bypass(specialization_failure)
         return build()
+    assert specialization is not None  # bound exactly when the digest succeeded
     with time_stage("lookup_ns"):
         semantic = _semantic_environment()
         compatible = (
@@ -192,6 +270,7 @@ def resolve_persistent(
             extra.digest,
             specialization,
             kind,
+            contract,
             semantic,
             config.root,
             config.readonly,
@@ -200,26 +279,48 @@ def resolve_persistent(
         if cached is not None:
             record_stats(object_hits=1)
             return cached
+        if lookup_only:
+            raise RuntimeError("Kernel specialization is not prepared; call it outside capture first")
         key = ArtifactKey(
             identity,
             digest_record((source_before, extra.digest)),
             digest_record((specialization, kind.value, semantic)),
+            contract=contract,
         )
         assert config.root is not None
         # Avoid tempfile's write probes under a readonly TMPDIR. The usual
         # build_output parent is created lazily; the exceptional temporary
         # parent is allocated securely before any runtime output can use it.
-        private_root = Path.cwd() / "build_output"
-        if private_root == config.root or config.root in private_root.parents:
-            private_root = _fallback_private_root(config.root, os.getpid())
-        store = JITArtifactStore(config.root, readonly=config.readonly, private_root=private_root)
+        # Placement is not a compilation input. Resolve it only for a new
+        # object, after the object hit above, without copying shared artifacts.
+        store = JITArtifactStore(config.root, readonly=config.readonly)
+        # Resolve here instead of in ArtifactStore so containment sees symlinks
+        # without adding a second filesystem traversal for the private root.
+        private_root = default_output_root().resolve()
+        if private_root == store.root or store.root in private_root.parents:
+            private_root = _fallback_private_root(store.root, os.getpid())
+        store.private_root = private_root
         spec = ArtifactSpec(
             ArtifactState.GENERATED,
             kind,
             ("distributed_meta.json", "orchestration/host_orch.py")
             if distributed
             else ("compiled_meta.json", "kernel_config.py"),
+            execution_capabilities=ExecutionCapabilities((contract,)),
         )
+        ready = store.lookup_ready(key, spec)
+        _event(ready.status)
+        if ready.handle is not None:
+            record_stats(ready_hits=1)
+            compiled = restore_artifact(
+                store,
+                ready.handle,
+                private_root / f"run-{uuid.uuid4().hex}",
+                _validated_manifest=ready.manifest,
+                consumer=contract,
+            )
+            owner._artifact_objects[compatible] = compiled
+            return compiled
         initial = store.lookup(key, spec)
         _event(initial.status)
         handle = initial.handle
@@ -228,7 +329,13 @@ def resolve_persistent(
             _event(ready.status)
             record_stats(**{"ready_hits" if ready.handle is not None else "generated_hits": 1})
             handle = ready.handle or handle
-            compiled = restore_artifact(store, handle, private_root / f"run-{uuid.uuid4().hex}")
+            compiled = restore_artifact(
+                store,
+                handle,
+                private_root / f"run-{uuid.uuid4().hex}",
+                _validated_manifest=ready.manifest if ready.handle is not None else initial.manifest,
+                consumer=contract,
+            )
             owner._artifact_objects[compatible] = compiled
             return compiled
         record_stats(misses=1)
@@ -264,6 +371,8 @@ def resolve_persistent(
             compiled = result.value
             bind_artifact(compiled, store, result.handle, private_root / f"run-{uuid.uuid4().hex}")
         else:
-            compiled = restore_artifact(store, result.handle, private_root / f"run-{uuid.uuid4().hex}")
+            compiled = restore_artifact(
+                store, result.handle, private_root / f"run-{uuid.uuid4().hex}", consumer=contract
+            )
         owner._artifact_objects[compatible] = compiled
         return compiled

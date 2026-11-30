@@ -1,13 +1,366 @@
-# Kernel-mode integration foundations
+# Torch eager kernel execution
 
-The internal torch adapter describes borrowed NPU arguments for a future kernel
-executor. It does not add a public kernel execution entry point. Existing JIT,
-compiled-program and Worker calls keep their current behavior.
+Direct `@pl.jit` calls execute eager kernels on the current Torch NPU stream after
+`pypto.torch.init()`. Explicit `op.compile()` retains program semantics. Both
+paths share specialization, compilation, artifact storage and the parameter
+contract described below.
+
+## Shared signature and L2 ABI
+
+`ParamInfo` is the immutable parameter snapshot shared by program execution,
+Torch call validation, registration metadata and assembly. Shape lists become
+tuples; JSON retains arrays. Shared helpers validate unique names and external
+return aliases. Aliases index the complete signature (including scalar slots)
+and may repeat. L2 pool capacities are checked separately at the single-chip
+boundary, so distributed metadata is not restricted by those limits.
+
+There is no separate kernel ABI descriptor or SDK field. Compilation identity
+uses the existing `ArtifactKey` and `ToolchainIdentity`, including the requested
+PROGRAM or KERNEL contract. Parameter dtype/layout serialization remains shared.
+IR construction and passes own parameter legality; call adapters validate scalar
+ranges and borrowed storage at their boundaries.
+
+## Shared compilation product
+
+The internal `CompiledArtifact` owns one single-chip directory, platform,
+`ArtifactMetadata` and lazy callable loading. `CompiledProgram` composes it and
+retains live IR, path compatibility, program return-style allocation and the
+program runner. Parameter names, output allocation slots and return count are
+computed from shared metadata, not stored again in the wrapper. Target accessors
+use the artifact's effective platform, including explicit reload overrides.
+Multi-orchestration children use the same product; the parent retains entry
+selection. Distributed execution retains its existing wrapper. The shared
+compiler writes each sidecar once; wrapping its result does not rewrite it.
+Legacy direct construction from live IR still creates a sidecar for compatibility.
+
+Public `ir.compile()` and internal `_compile_artifact(contract=KERNEL)` run the
+same passes and codegen through `_compile_to_files()`, which returns lowered IR
+and build metadata without an execution wrapper. `_compile_artifact()` accepts
+one single-chip entry and always returns `CompiledArtifact`. Public `compile()`
+owns single-program, multi-entry and distributed wrapping, including the legacy
+fallback for programs without a canonical lowered signature.
+Public `compile()` explicitly requests PROGRAM; direct JIT calls request KERNEL.
+The common cache key, manifest capabilities and restore consumer carry that
+contract, so neither execution path can reuse an incompatible artifact.
+There is no public `compile_kernel()`.
+The `contract` selects PROGRAM/KERNEL calling rules; `execution_mode` independently
+selects SIM/ONBOARD for the target platform. Kernel validation requires one chip
+and entry, caller-supplied Out/InOut buffers, and tensor returns
+that alias external parameters. The existing C++ return-lineage analysis derives
+the ordered aliases from the original IR, including duplicates. This contract
+checks the external entry signature, without a separate internal write/alias scan.
+Internal submits may omit runtime-allocated Out parameters. Post-lowering
+checks validate the external parameter ABI: count, order, names, directions,
+dtype and storage. SSA version suffixes are removed from external parameter names.
+HBG host tensor data reads/writes are rejected; device submit
+predicates retain their existing semantics. Program compilation keeps its
+allocation and host-control behavior.
+
+Metadata distinguishes `params` (logical caller signature) from `lowered_params`
+(assembly signature); both use `ParamInfo`. PROGRAM argument binding and output
+allocation use the original, pre-lowering `params`, including after reloading
+an artifact and when selecting a multi-orchestration child. `lowered_params`
+provides the expected NZ shape for resident-tensor and packed-FP4 argument
+validation: block the caller's logical shape and compare it with the compiler's
+rank-five shape. Runtime NZ blocking derives C0 from the IR dtype's bit width,
+including when that dtype has no mapping in the installed Torch version.
+For unmapped NZ dtypes, resident carriers must match the IR storage width.
+Ordinary and already-lowered compilation inputs use the same
+comparison; no shape-stage flag or sidecar format change is needed. Static NZ
+shapes that block identically are storage-compatible, even if their logical ranks
+or leading-axis decompositions differ. Dynamic NZ still requires logical rank
+three because entry code reads the batch from the first axis.
+Legacy direct wrappers and schema-1/2 sidecars without a separate lowered
+signature normalize non-five-dimensional NZ shapes at the metadata boundary.
+Schema-3 PROGRAM-only direct-wrapper sidecars with no return-alias analysis and
+identical `params`/`lowered_params` use the same normalization.
+They retain the old blocked convention for five-dimensional shapes; recompile
+ambiguous legacy logical rank-five artifacts. Torch interop validates logical shapes.
+NZ lowering is checked against the unpadded blocked representation in element
+units with unchanged dtype, preserving byte size. Dynamic NZ supports the logical
+`[B, R, C]` batch dimension. A blocked shape is never treated as a Torch shape.
+
+`compiled_meta.json` schema 3 persists both signatures, return count, aliases,
+platform/backend and verified execution capabilities. Producers declare only the
+requested capability, never implicit dual-mode support. Schema 1/2 program
+metadata can reload as PROGRAM only; it does not establish a kernel contract.
+Missing kernel fields, invalid indices or mismatched capabilities require
+recompilation. `from_dir()` reads metadata without loading native code.
+
+`ArtifactRuntime` remains the sole cache promotion/loading engine. Single-chip
+cache restoration first creates a `CompiledArtifact`, then wraps it for a PROGRAM
+consumer. The internal KERNEL consumer receives the artifact directly. Manifest,
+build locks, prebuilt validation and stage promotion are shared. Loading is
+serialized, publishes success only after assembly, and does not initialize,
+register with or execute a Worker. Cache promotion preserves source-path identity;
+run output remains outside the immutable cache. Handles, streams, input tensors
+and per-run resources never enter the common product.
+
+Program submission builds address-free `TaskArgs`; Simpler materializes those
+into `ChipStorageTaskArgs`. The Torch adapter submits `TaskArgs`
+through the public Worker interface, using `Buffer.wrap` and Simpler Tensor views
+for borrowed device storage. Scalar values and types use the public
+`TaskArgs` typed scalar interface, leaving ABI encoding to Simpler.
+`ScalarArgument` retains the validated value and dtype without encoding it.
+KERNEL orchestration callable signatures append SCALAR slots after tensor
+directions so Simpler can validate both argument-pool counts. PROGRAM and
+per-core dependency signatures retain their tensor-only convention.
+
+Runtime capability checks run at explicit Torch kernel initialization. The lifecycle
+layer supports Worker initialization, callable registration and eager submission.
+Public operator registration and DFX windows remain separate migration steps.
+
+## Process initialization and lifecycle
+
+The internal `runtime/kernel` package groups code by ownership:
+
+- `session.py`: configuration, runtime capability checks and `_BorrowedWorkerSession`,
+  which binds lifecycle operations on a public `simpler.Worker` to the Torch context.
+- `context.py`: process state, concurrent registration reuse and pending-ticket cleanup.
+- `owner.py`: the lifecycle owner thread.
+- `callable.py`: shared artifact identity and context-bound registration records.
+- `pending.py`: prepared native submission and per-call resource retention.
+- `arguments.py`: session-owned storage registrations and per-call TaskArgs leases.
+
+The session is a lifecycle adapter, not a separate execution engine. Simpler owns
+callable registration and execution; the process manager owns admission and caches.
+
+`pypto.torch.init()` explicitly borrows the current torch_npu device context. It
+supports onboard `a2a3` with `tensormap_and_ringbuffer` or `host_build_graph`.
+An explicit `device` must equal the framework's current device; initialization
+never selects a device. Graph capture raises `NotImplementedError` before a
+process mode is claimed. Shared `CallConfig.validate()` checks native ring-size
+constraints during preflight. Invalid configuration, missing capabilities and stale
+runtime identity also fail during preflight. Internal/runtime exceptions retain
+their original types.
+
+The configuration includes AICPU threads, swimlane/dep-gen settings, output
+directory, ring task-window/heap/dependency-pool sizing and an optional
+`workspace_budget_bytes`. Ring scalars broadcast to four scope-depth rings.
+Diagnostics require an output directory; this step reserves the configuration,
+while public DFX windows are a later step. The workspace budget follows the
+public Worker's minimum of 1024 bytes and excludes borrowed tensor storage.
+
+The `runtime/` submodule records the Simpler revision for this checkout. The `check_runtime_pin`
+policy remains authoritative for the installed native binding, including its
+missing-identity and explicit-skip rules. A separate availability check requires
+public borrowed init, caller-stream preparation, Buffer/TaskArgs, PreparedSubmission and
+`flush_diagnostics` interfaces. It never consults the obsolete kernel supported
+bit or private Worker slots. Interface checks and UT do not establish device
+execution correctness.
+
+One manager owns a Worker and a nonzero context-generation token per process.
+Its states are UNINITIALIZED, INITIALIZING, READY, FAILED, CLOSING and CLOSED.
+Identical configuration is idempotent; conflicts and recursive initialization
+fail. Concurrent initialization shares one result. Native initialization failure
+retains the Worker and the process mode for cleanup. Closing is terminal: it does
+not permit switching to program execution. Program mode is claimed before
+runner execution (including DFX dependency-capture subprocesses), and at direct
+Worker initialization, not at import, compilation or metadata loading.
+One-shot distributed execution claims program mode before changing host tensor
+storage to shared memory or clearing prior dispatch diagnostics. A child
+forked after kernel initialization must use a fresh spawned process; an untouched
+manager is replaced once in the single-threaded at-fork child callback, including
+its inherited locks, before concurrent first use.
+The mode gate is also reset in an at-fork child callback when the parent was
+unclaimed or in PROGRAM mode. Competing PROGRAM/KERNEL claims in that child
+share one lock: one mode wins and the other raises before native Worker
+initialization. An inherited KERNEL claim is never reset.
+
+The lifecycle owner thread binds the borrowed RTS context before public
+`Worker(level=2).init(prewarm_config=..., borrowed_context_generation=...)`,
+`Worker.register(callable)` and `Worker.close()`. Simpler owns runtime binaries,
+slots and native cleanup. Registration loads `CompiledArtifact` through its
+existing shared loader, requires KERNEL capability and matching platform/runtime,
+and retains its opaque `CallableHandle`. The existing `ArtifactKey` keys cached registrations; private products use object
+identity because their directories can be overwritten. No new digest is defined.
+Concurrent preparations share success or failure. Busy
+registry and capacity errors propagate without drains, waits or eviction.
+
+Pending tickets retain registration and per-call owners before preparation and
+enqueue. `Worker.prepare_submission` snapshots arguments and returns a
+`PreparedSubmission`; queue execution uses its native reference. Ordinary
+admission polls `done` and uses `wait(timeout=0)` for bounded retirement.
+`safe_to_release` is the cleanup proof, including after errors. Unknown completion,
+observation timeouts and failed source release retain owners for retry. Explicit
+drain/shutdown may synchronize the retained framework stream and wait for retirement.
+Safely retired failures release resources while preserving the original error.
+
+The optional `_torch_npu` extension supplies lifecycle/context and NZ storage
+queries, allocator protection and the Torch queue bridge. Build it with
+`-DPYPTO_BUILD_TORCH_NPU=ON` using matching Torch, torch_npu and CANN
+headers/libraries. The configure-time C++11 ABI check also runs when
+`PYTHONOPTIMIZE` is enabled. It links no Simpler C++
+implementation or separate kernel ABI. The default core build does not require
+these optional dependencies. Shutdown wraps the verified framework teardown
+hooks (torch_npu `2.6.0.post2` and `2.10.0.post2`, allowing build suffixes), closing
+PyPTO before framework teardown. Unsafe cleanup retains a native lifetime anchor
+through process exit rather than running destructors after context destruction.
+In a forked child, shutdown anchors the inherited state before framework teardown
+without acquiring inherited locks or closing the parent's Worker.
+
+## Direct JIT calls
+
+```python
+import pypto.torch
+from pypto.runtime import CompileOptions, ExecutionMode
+
+pypto.torch.init()
+# x and out are real NPU tensors; every Out/InOut buffer is supplied.
+result = op(x, out, config=CompileOptions(execution_mode=ExecutionMode.ONBOARD))
+```
+
+Initialization must succeed before argument binding or compilation. Omitting
+`config` or using the default platform in `CompileOptions` selects the initialized
+target. A non-default different platform is rejected, as are `RunConfig` and
+distributed configurations. Without an active `PassContext`, compilation uses
+the runtime bound by `init`, including HBG. An active context must select the
+same runtime. The resolved platform and runtime also identify cached artifacts.
+`op.compile(..., config=run_config)` and `op.warmup(...)` keep program semantics
+and require no kernel initialization. Program and kernel execution remain
+mutually exclusive within one process.
+
+The first eager call specializes, validates the logical signature, runs shared
+passes/codegen, loads/assembles the artifact and registers its callable. Repeated
+calls reuse compatible artifacts and handles; runtime scalar changes do not
+recompile. Returns are aliases of caller tensors, including repeated aliases.
+No business output is allocated. Graph capture requires prior eager execution
+of every specialization and completed registration; cold cache misses are refused.
+
+Kernel calls use `runtime.kernel.arguments.BorrowedArguments` to build TaskArgs
+from validated NPU call frames and own the per-call storage leases. They do not
+enter the program `runtime.tensor_arg.make_tensor_arg` helper. The pending ticket
+retains BorrowedArguments until retirement, then calls its `release()` method.
+Storage is registered by its base address and full capacity with
+`Buffer.wrap(..., location=worker.device_location)`. Tensor views preserve byte
+offsets and strides; native NZ uses validated physical blocked dimensions.
+Same-storage views and overlapping pending calls share a session source. Each
+call holds a lease until retirement; the final lease calls `Worker.release_buffer()`
+to close the source and evict its cached imports. Failed release retains the lease for retry. Tensor
+arguments use INPUT/OUTPUT_EXISTING/INOUT and explicit NONE transfers. Typed
+ctypes scalars use public `TaskArgs.add_scalar`; no implicit H2D occurs.
+
+A Python pending ticket owns BorrowedArguments, the Torch stream, configuration,
+Worker and callable before preparation or `RunOpApiV2` enqueue. The caller obtains
+the raw stream through `stream(false)` without draining the host queue, then calls
+`Worker.prepare_submission(..., caller_stream=..., keepalive=...)`. Preparation
+snapshots arguments/configuration and reserves owners without launching or waiting
+for lane capacity.
+
+The native adapter reads `PreparedSubmission.native_handle` with the GIL and
+retains a `NativeSubmissionRef`. Queue callbacks call its C++ `submit()` directly;
+submission, error recording and native reference destruction do not enter Python.
+The adapter releases the caller GIL during queue admission and does not use
+`g_used_aclop`. Native failures return nonzero to Torch, which discards later queued consumers and
+reports failure at synchronization. Explicit drain/close cancels those discarded
+submissions; the prepared ticket retains the original execution error.
+Build the adapter and Simpler together: the header comes from the installed
+`simpler_setup.environment.PROJECT_ROOT / "src/common/worker"`, including wheel
+assets. The capsule is a same-build interface, not a separately versioned ABI.
+
+Outer JIT return, native submission and device completion remain distinct.
+Ordinary eager-ticket observation uses bounded `wait` and requires a true
+`safe_to_release` before owners are released. Outside capture, admission can
+synchronize prior work to reclaim a destroyed graph; the new submission still
+returns without waiting for its own callback.
+If enqueue raises, attempt cancellation; cancellation alone is not cleanup proof.
+Already-consumed or unsafe tickets remain tracked. Explicit shutdown waits for
+remaining work. Simpler submission retains its existing capacity backpressure.
+
+Unit tests use real initialization state transitions, JIT passes/codegen, shared
+artifact publication/restoration and binary validation, with external compiler
+output and native/framework boundaries mocked. They do not validate optional
+adapter compilation, real taskQueue/GIL/lock behavior, allocator safety or NPU
+numerical execution. The device-gated STs below cover numerical execution and
+queue-drain regressions; skipped cases do not establish device correctness.
+
+## Native Torch graph capture
+
+Call each specialization eagerly and synchronize before capture. `compile()` and
+`warmup()` request the PROGRAM contract and do not prepare a Kernel registration.
+Capture uses the existing KERNEL specialization and callable; it never compiles,
+loads a new binary or initializes a Worker. Initialize with diagnostics disabled.
+If earlier eager work is still queued or running, the Worker refuses the captured
+call before enqueue. End capture, synchronize the NPU, and retry recording.
+
+If a configured `CacheConfig.extra_source_paths` entry is missing, eager warmup
+can succeed with a private build whose fingerprint capture cannot look up.
+Restore the missing input or call `pypto.configure_cache(pypto.CacheConfig(enabled=False))`
+when using process defaults, then repeat eager warmup and synchronization.
+
+```python
+import torch
+import torch_npu
+import pypto.torch
+
+pypto.torch.init()
+op(x, out)  # Existing @pl.jit kernel, with caller-owned NPU input/output tensors.
+torch_npu.npu.synchronize()
+# Restore any InOut state changed by eager warmup before recording.
+graph = torch_npu.npu.NPUGraph()
+with torch_npu.npu.graph(graph):
+    op(x, out)
+graph.replay()
+torch_npu.npu.synchronize()
+graph.reset()
+op(x, out)  # Automatically reclaim the destroyed graph before enqueueing this call.
+torch_npu.npu.synchronize()
+```
+
+PyPTO queries the active ACL model using a non-draining stream lookup at each
+call. The session groups submissions by model and uses Simpler's same-build
+`_register_model_destroy_notice(anchor)` interface to share one model destroy notice.
+Each invocation still owns its own preparation, argument snapshot and retained
+resources. Model addresses can be reused only after the previous destroy notice.
+No Python graph object is retained and no `NPUGraph` method is patched or wrapped.
+Record all PyPTO nodes of a graph on one stream. An attempted PyPTO call on a
+second stream joined to the same graph is refused before submission and leaves
+the Worker available. The graph can subsequently replay on a different stream.
+The original torch_npu graph context owns capture begin/end, replay and reset.
+
+Capture admission enqueues the same GIL-free native submit callback as eager
+execution and returns output aliases without waiting for that callback. The
+original framework capture-end boundary drains the host queue before ending
+RTS recording. Replay does not reenter Python JIT. Addresses, scalar values and
+Host-derived structure remain fixed; ordered changes to device data at those
+addresses are visible to later replay. Concurrent replay is not qualified.
+
+Ending capture or synchronizing a replay does not end future graph uses.
+Captured tickets retain tensor/storage, stream and callable owners until the
+native model destroy notice and checked cleanup. Each subsequent ordinary
+`op()` automatically reclaims destroyed graphs before enqueueing its own callback.
+This cleanup may synchronize all device streams because replay can use a stream
+different from recording. Live graphs remain retained and replayable.
+
+Reclamation is deferred when the calling stream is recording, including when
+a new model reuses a destroyed model's address. Eager admission also checks
+streams retained from PyPTO recordings, so a queued stream join cannot trigger
+eager cleanup. A recording on an unrelated stream with no PyPTO owner can
+still coincide with device synchronization and leave the Worker failed.
+Schedule ordinary calls that reclaim graphs after such recordings end.
+Completed eager warmup may still be polled out of the native
+execution lane during capture, while its finalization is deferred until outside
+recording. Simpler's `safe_to_release` remains the final owner-release condition. Failed cleanup retains owners and refuses the new submission.
+If there are no subsequent calls, shutdown attempts reclamation. There is no
+public `drain()` API, no background reclaimer and no need for an extra user call.
+
+The existing shutdown hook never resets or disables user graphs. A graph still
+alive at Worker close retains its resources. Close reports an error after
+processing other pending tickets, which can include waiting for eager work. Reset
+or destroy graphs before process teardown. Failed destruction, partial recording,
+failed synchronization and failed native release retain owners for cleanup retry.
+
+`tests/st/runtime/kernel/test_torch_capture.py` covers HBG/TMR and task queue 0/1:
+cold-call refusal, three live graphs with multiple interleaved Torch/PyPTO nodes,
+changed-input replay on another stream, fixed scalar snapshots, independent model
+release, survivor replay and subsequent eager reuse. Unit tests additionally
+cover queued callbacks, model-address reuse, failed retention, cleanup retry and
+unchanged graph methods. CPU tests do not establish hardware qualification.
 
 ## Call metadata and ownership
 
-[`CallSignature`](../../../../python/pypto/torch/interop.py) copies the shared
-`ir.param_info.ParamInfo` signature once. `describe_call(args)` uses
+[`CallSignature`](../../../../python/pypto/torch/interop.py) retains the shared immutable
+`ir.param_info.ParamInfo` signature. `describe_call(args)` uses
 `bind_complete_args`, so every Out/InOut parameter must be supplied before any
 framework-context query. Return aliases are tensor indices in the complete
 parameter list; an alias cannot refer to a scalar or an absent argument.
@@ -23,7 +376,7 @@ Each call produces a new immutable `CallFrame`:
 | `return_tensors` | The exact caller objects selected by validated return aliases. |
 
 Tensor and scalar ordering does not define a native ABI layout. Native argument
-encoding will consume these values together with a validated kernel descriptor.
+encoding consumes these values together with validated artifact metadata.
 Addresses, scalar values and streams are per-call state, not compilation keys or
 persistent metadata.
 
@@ -38,6 +391,8 @@ borrowed storage while a frame is in use.
 
 - Accept real NPU torch tensors on one device. CPU, Meta/Fake tensors and
   Worker-owned objects are rejected; the adapter never selects program mode.
+- Reject BOOL tensors before compilation or source registration: the pinned runtime
+  has no borrowed BOOL tensor mapping. BOOL scalar arguments remain supported.
 - Check dtype and rank against `ParamInfo`. Static carrier dimensions must
   match; `-1` dimensions use the current extent. Packed FP4 uses the carrier
   shape already provided by `ParamInfo`, without expanding it again.
@@ -45,15 +400,26 @@ borrowed storage while a frame is in use.
   nonzero storage offsets and logical data pointers. Other formats, transposed
   views, unresolved conjugate/negative views and invalid storage bounds fail
   explicitly, without copying or format conversion.
-- Empty views access no elements, so their nonnegative storage offsets may
-  exceed storage capacity. The accessed-range upper bound applies only to
-  nonempty views.
-- Accept exact tensor-view aliases and disjoint views of shared storage.
+- An explicit `layout="NZ"` and `platform="a2a3"` permit native format 29 for
+  read-only FP16/BF16/INT8 inputs. Physical dimensions must match the complete,
+  unpadded NZ matrix, with zero storage offset. A declared NZ parameter rejects
+  base-format storage; the adapter never converts its layout. The physical descriptor query is
+  lazy and requires the optional native adapter; tests replace only that query.
+  Signature validation compares the logical Torch shape directly with logical
+  `ParamInfo`; the physical query separately checks blocking and byte capacity.
+- `CallSignature` accepts empty views: they access no elements, so their
+  nonnegative storage offsets may exceed storage capacity. The accessed-range
+  upper bound applies only to nonempty views. Eager launch has a narrower
+  runtime descriptor contract: rank 1..5 and positive u32 extents/strides.
+  It rejects zero-sized tensors before compilation or registration, even when
+  frame validation succeeds; empty-view interop tests cover frame validation only.
+- Accept exact byte-span aliases, including different dtype/shape views, and
+  disjoint views of shared storage.
   Overlapping read-only views are allowed. Partially overlapping views involving
   Out/InOut require a richer alias contract and are rejected.
 - Copy Python or correctly typed ctypes scalars using the program scalar type
   map. Integer values must fit their declared type; floats are not silently
-  truncated into integers. This does not change JIT runtime-scalar or constant
+  truncated into integers; finite floating-point overflow is rejected. This does not change JIT runtime-scalar or constant
   classification.
 - Reject gradient-bearing tensors when autograd is enabled. `torch.no_grad()`
   inference may borrow model parameters; no backward implementation is supplied.
@@ -67,7 +433,7 @@ Simpler/PyPTO Worker.
 
 ## Internal schema and Fake/Meta helpers
 
-`pypto.torch.registration.RegistrationSignature` copies the same `ParamInfo` carrier
+`pypto.torch.registration.RegistrationSignature` retains the same immutable `ParamInfo` carrier
 shapes and return-slot indices. Its `schema(name)` method marks Out/InOut tensor
 arguments writable and connects each tensor return to the corresponding input
 alias set. All arguments remain required; no output allocation is inferred.
@@ -122,17 +488,18 @@ execution, autograd and the final compiler integration remain later work.
 
 ## Optional dependencies and scope
 
-`import pypto.torch` exports no execution API. Importing it or its `interop`
+`import pypto.torch` exports `init`; initialized direct JIT calls submit eager kernels. Importing it or its `interop`
 or `registration` module does not request torch_npu, Simpler or a native launch
 extension.
 `torch` remains a normal PyPTO dependency. A real call description loads
 `torch_npu` on demand and reports a targeted error if it is unavailable.
 
-This foundation covers metadata validation, Python call-frame ownership, and
-internal schema/Fake helpers.
-It does not claim kernel launch, taskQueue ordering, allocator safety, eager
-numerical execution or ACLGraph support. Those need the native adapter and
-runtime integration before a public entry-point switch.
+Shared compilation, metadata/cache loading, call-frame ownership, process
+initialization and eager submission are implemented. Direct JIT calls use the
+Torch queue bridge; explicit `compile()` retains program execution. Unit tests
+cover queue ordering and resource lifetime with mocked execution boundaries.
+Native adapter builds, real-device numerical correctness and allocator safety
+require device validation, including capture/replay on the target framework version.
 
 ## Verification
 
@@ -159,9 +526,135 @@ imports with optional runtime dependencies forbidden.
 
 `tests/st/runtime/kernel/test_torch_interop.py` checks actual NPU tensors,
 non-default streams, offset views and noncontiguous-input rejection. It skips
-when a real NPU is unavailable or the selected platform is a simulator. These
-are metadata tests, not PyPTO kernel-execution tests.
+when a real NPU is unavailable or the selected platform is a simulator. It also
+checks GIL-held queue drains (`stream.query()` and `empty_cache()`) in fresh
+subprocesses with the native adapter. A test-only native capsule gates the callback until a native thread releases it;
+a separate bounded wait holds the GIL throughout. These isolate queue/GIL behavior
+without launching a PyPTO device kernel.
 
 `tests/ut/torch/test_registration.py` covers schema mutation/alias contracts,
 Fake/Meta and symbolic inputs, isolated imports, duplicate definitions, and
 test-only dispatcher/compiler integration without a real kernel executor.
+
+`tests/st/runtime/kernel/test_torch_eager.py` adds numerical eager execution STs
+for a single call, eight dependent calls, and alternating Torch NPU/PyPTO calls.
+Each scenario runs on default and non-default streams with both supported
+runtimes and task queue modes 0/1, in a fresh interpreter to isolate process execution modes. CI uses a
+separate pytest invocation so the parent has not initialized the device. Outputs are
+checked against CPU references after one final stream synchronization; no
+synchronization separates the dependent or interleaved calls. NaN-initialized
+output buffers and changing runtime scalars detect missing or stale writes.
+
+```bash
+python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a2a3 --device=0 -v
+```
+
+The 24 execution cases require a real NPU, `torch_npu`, and the optional
+`pypto._torch_npu` adapter. They skip when these prerequisites are absent or
+`--codegen-only` is selected. Two separate codegen smoke cases compile the test
+kernel for both runtimes without claiming to validate device execution. A green
+job with skipped execution cases is not evidence of numerical eager correctness.
+
+## SHMEM graphs and the Qwen3 TP workload
+
+In-process SHMEM kernels use the ordinary `@pl.jit` call interface after
+`pypto.torch.init()`. Pass a contiguous view returned by
+`ShmemWindow.as_torch_tensor()` for each `pld.DistributedTensor` parameter. For
+example, `tput_chip(x, src, dst)` passes only the declared arguments. The
+compiler records which tensor supplies each generated `CommContext`; the
+runtime checks the backing window, fills the context slots and retains its
+owner until asynchronous work or graph replay retires. Use Gloo for the default
+WORLD group because the NPU backend allocates symmetric memory across WORLD.
+
+Use `examples/distributed/08_gloo_shmem_collectives.py --prepare-only` to warm
+the JIT artifact cache on the CPU. Use the same PTOAS, CANN and SHMEM
+environment and artifact directory for the two-rank device run. The graph and model benchmarks also support prebuilt
+artifact bundles with the same tensor arguments. Regenerate bundles that
+predate communication-context binding metadata.
+
+Synchronization and retirement govern ownership. Synchronize device work, reset
+the graphs that refer to the window, and drain their tickets before dropping
+the window and its views. Torch symmetric memory manages the backing allocation.
+
+`tests/st/runtime/kernel/test_gloo_shmem_capture.py` records real Torch graphs
+containing local kernels and SHMEM communication. It covers TSTORE, TPUT,
+allreduce, changing replay inputs, device barriers, and graph resource retirement
+on 2/4/8 ranks. Prepare with
+`tests/st/runtime/kernel/capture_kernels.py --artifacts <directory>` outside the
+allocation; select `--runtime host_build_graph` for HBG and use a separate directory.
+Run under allocated torchrun with `PYPTO_SHMEM_EAGER_ARTIFACTS=<directory>`,
+separately for `TASK_QUEUE_ENABLE=0` and `1`.
+
+`examples/models/qwen3_tp` implements fixed-shape Qwen3-14B prefill and decode
+using the existing KERNEL worker. It has no PROGRAM worker or borrowed PROGRAM
+context. Gloo bootstraps the SHMEM window; each reduction publishes data, executes
+a reusable device barrier, sums peer data, and executes a second barrier before
+reuse. Both eager and capture use this same sequence. Weights use BF16 storage,
+with FP32 intermediate arithmetic and explicit rounding boundaries; this is not
+bitwise equivalence to Hugging Face eager BF16.
+
+Prepare artifacts and rank-local weights before requesting devices:
+
+```bash
+WORLD_SIZE=2 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m examples.models.qwen3_tp.prepare   --artifacts build/qwen-kernel/artifacts --weights build/qwen-kernel/weights   --model /path/to/Qwen3-14B
+```
+
+On allocated devices, launch the benchmark as a module from the repository root:
+
+```bash
+torchrun --standalone --nproc-per-node=2 --module tests.benchmarks.qwen3_kernel \
+  --mode eager --artifacts build/qwen-kernel/artifacts --weights build/qwen-kernel/weights \
+  --prompt-ids prompt.json --output result.json
+```
+
+Use `--mode capture` to measure graph replay. The default workload has
+five measured requests after one warm-up, each producing eight greedy tokens.
+The prompt file is a nonempty JSON array of token IDs, at most 32 tokens;
+batch size is one and total cached length is at most 128.
+
+The runner groups attention preparation, scores, softmax, context and cast into
+one submission per layer, preserving the five device tasks and their external
+intermediate buffers. This reduces per-rank calls per forward from 763 to 603.
+Use `--unfused-attention` for the separate-call control, or `--paired-attention`
+with eager mode to alternate both configurations in one process. Paired runs
+warm each configuration and check all logits for bitwise equality outside the
+timer.
+
+TP2 HBG eager also groups attention with its reduction and FFN with its
+reduction. Decode submits the KV write separately before attention reads a
+read-only cache slice. Use `--paired-layer-grouping --warmups 3` to compare
+this path with the attention-only grouping in one process. `--profile-host`
+records one measured request per configuration with cProfile. Its timings
+include profiler overhead.
+
+Capture caches one graph per `(position, token_count)`, keeping tensor addresses
+and scalar bindings fixed; subsequent requests update input contents and replay
+those graphs. This bounded demonstration is not a general dynamic-position
+serving implementation. All graphs are reset before closing the worker.
+
+The runner sets `ring_task_window=16`, `ring_heap=1048576` bytes and
+`ring_dep_pool=64` for both modes. Entries submitted during capture use at
+most five tasks. The model uses caller-owned tensors for intermediates.
+Preparation defaults to HBG, which shares heap scratch between ordered
+invocations. TMR can be selected with `--runtime tensormap_and_ringbuffer` for
+eager execution, but its retained per-invocation runtime pools can exhaust device
+memory when caching all model graphs, even after reducing ring sizes.
+After recording a new graph, ranks rendezvous through Gloo before its first
+replay; otherwise an early rank could time out in a device barrier while its
+peer is still recording. Cached replays have no such Host rendezvous. They synchronize device completion
+without draining live graph tickets; those tickets are reclaimed after graph
+reset during final cleanup.
+
+Compare with `tests/benchmarks/qwen3_native_vllm.py` using the same model, TP size,
+prompt and output length. It uses the installed vLLM default graph configuration;
+`--enforce-eager` selects its eager baseline. The output also records
+`VLLM_BATCH_INVARIANT` when that native setting is used. Record the selected configuration
+and dependency versions with the results. Compare warm request wall time
+including generation and sampling; phase timings have different engine boundaries
+and must be labelled separately. Initialization and graph recording are excluded
+from warm measurements. Any vLLM internal compilation during initialization still
+runs inside its allocated device job; PyPTO artifacts are prepared beforehand.
+The standalone runner copies logits to CPU before greedy sampling; vLLM has its
+own scheduling, sampling and KV-cache implementation. Save raw samples and tokens,
+and validate saved logits with `tests/st/distributed/test_qwen3_tp_reference.py`
+on CPU before treating a timing as a successful model result.

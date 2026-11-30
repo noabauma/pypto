@@ -23,7 +23,7 @@ namespace backend {
 
 /// Native precision attributes are selected by the recipe, never by lowering text.
 enum class BufferPrecisionKind { None, Div, Log, Recip };
-enum class BufferElementwiseTypePolicy { MatchingVec, StaticDenseFP32 };
+enum class BufferElementwiseTypePolicy { MatchingVec, DenseFP32 };
 enum class BufferDestinationAliasPolicy { ExactOrDisjoint, Disjoint };
 enum class BufferElementwiseOperandKind { Buffer, ElementScalar };
 
@@ -42,8 +42,9 @@ struct BufferElementwiseRecipe {
   const char* native_op;
   std::vector<BufferElementwiseInput> inputs;
   BufferPrecisionKind precision = BufferPrecisionKind::None;
-  BufferElementwiseTypePolicy types = BufferElementwiseTypePolicy::StaticDenseFP32;
+  BufferElementwiseTypePolicy types = BufferElementwiseTypePolicy::DenseFP32;
   BufferDestinationAliasPolicy destination_alias = BufferDestinationAliasPolicy::ExactOrDisjoint;
+  bool default_enabled = false;  ///< Accepted forms may use the default whole-kernel path.
 };
 
 const std::vector<BufferElementwiseRecipe>& GetBufferElementwiseRecipes();
@@ -52,6 +53,9 @@ const BufferElementwiseRecipe* FindBufferElementwiseRecipe(const std::string& na
 
 /// Sorted snapshot of actual logical names; physical forms remain recipe-limited.
 std::vector<std::string> GetBufferElementwiseRecipeNames();
+
+/// Non-throwing logical form check before storage planning.
+bool SupportsLogicalBufferElementwise(const BufferElementwiseRecipe& recipe, const ir::CallPtr& call);
 
 /// Validate the real explicit operands; does not create or mutate logical Tile IR.
 void ValidateBufferElementwiseOperands(const BufferElementwiseRecipe& recipe,

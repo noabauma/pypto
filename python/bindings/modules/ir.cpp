@@ -10,6 +10,7 @@
  */
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -34,6 +35,7 @@
 #include "pypto/core/any_cast.h"
 #include "pypto/core/common.h"
 #include "pypto/core/error.h"
+#include "pypto/ir/acc_push_epilogue.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -47,13 +49,19 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/serialization/deserializer.h"
 #include "pypto/ir/serialization/serializer.h"
+#include "pypto/ir/simt.h"
+#include "pypto/ir/simt_analysis.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/op_conversion_registry.h"
 #include "pypto/ir/transforms/printer.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/deep_clone_utils.h"
+#include "pypto/ir/transforms/utils/hardware_loop_analysis.h"
+#include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/parent_stmt_analysis.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -111,10 +119,17 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
   for (auto item : kwargs_dict) {
     std::string key = nb::cast<std::string>(item.first);
 
+    if (key == kAttrExternalReturnParams && !nb::isinstance<nb::list>(item.second) &&
+        !nb::isinstance<nb::tuple>(item.second)) {
+      throw pypto::TypeError("external return parameters must be a list of parameter Vars");
+    }
+
     // Try to cast to common types
     // NOTE: Check DataType/MemorySpace/PipeType/CoreType/PadValue BEFORE int, and bool BEFORE int
     if (nb::isinstance<DataType>(item.second)) {
       kwargs.emplace_back(key, nb::cast<DataType>(item.second));
+    } else if (nb::isinstance<SimtAxis>(item.second)) {
+      kwargs.emplace_back(key, nb::cast<SimtAxis>(item.second));
     } else if (nb::isinstance<MemorySpace>(item.second)) {
       kwargs.emplace_back(key, nb::cast<MemorySpace>(item.second));
     } else if (nb::isinstance<TensorLayout>(item.second)) {
@@ -165,10 +180,13 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       kwargs.emplace_back(key, nb::cast<std::string>(item.second));
     } else if (nb::isinstance<nb::float_>(item.second)) {
       kwargs.emplace_back(key, nb::cast<double>(item.second));
+    } else if (key == "acc_push_epilogue" && nb::isinstance<nb::dict>(item.second)) {
+      kwargs.emplace_back(key, nb::cast<AccPushEpilogue>(item.second));
     } else if (nb::isinstance<nb::list>(item.second) || nb::isinstance<nb::tuple>(item.second)) {
       // Lists/tuples carry exactly one element type, dispatched by attr key:
       //   - kAttrArgDirections             -> vector<ArgDirection>
       //   - kAttrArgDirectionOverrides     -> vector<int32_t>
+      //   - kSimtBlockDimsAttr            -> vector<int32_t> (derived helper metadata)
       //   - kAttrManualDepEdges /
       //     kAttrCompilerManualDepEdges /
       //     kAttrArgDirOverrideVars /
@@ -177,7 +195,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       // payloads (e.g. ``manual_dep_edges=[1]``) and fail later in codegen
       // instead of raising at parse time.
       auto seq = nb::cast<nb::sequence>(item.second);
-      if (key == kAttrArgDirectionOverrides) {
+      if (key == kAttrArgDirectionOverrides || key == kSimtBlockDimsAttr) {
         std::vector<int32_t> idxs;
         for (auto elem : seq) {
           if (nb::isinstance<nb::bool_>(elem) || !nb::isinstance<nb::int_>(elem)) {
@@ -192,7 +210,7 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
         }
         kwargs.emplace_back(key, std::move(idxs));
       } else if (key == kAttrManualDepEdges || key == kAttrCompilerManualDepEdges ||
-                 key == kAttrArgDirOverrideVars || key == kAttrDumpVars) {
+                 key == kAttrArgDirOverrideVars || key == kAttrDumpVars || key == kAttrExternalReturnParams) {
         std::vector<VarPtr> vars;
         for (auto elem : seq) {
           if (!nb::isinstance<Var>(elem)) {
@@ -282,8 +300,8 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
             throw pypto::TypeError(
                 "Unsupported list element type for key: " + key +
                 ". A list-valued attr under an arbitrary key may hold Var (a reference) or "
-                "ArgDirection. Integer lists are accepted only for the reserved key '" +
-                std::string(kAttrArgDirectionOverrides) + "'.");
+                "ArgDirection. Integer lists are accepted only for the reserved keys '" +
+                std::string(kAttrArgDirectionOverrides) + "' and '" + kSimtBlockDimsAttr + "'.");
           }
           dirs.push_back(nb::cast<ArgDirection>(elem));
         }
@@ -346,8 +364,81 @@ void CheckSlotCount(uint64_t slots) {
   CHECK(slots >= 1) << "A declared allocation must have at least one slot, got slots=" << slots;
 }
 
+/// Normalize a shape sequence that may mix constant extents with IR expressions.
+///
+/// ``shape: Sequence[Expr | int]`` is the declared contract of ``TensorType`` and
+/// ``TileType`` (see the stubs): a symbolic extent next to a literal one is
+/// ordinary, e.g. ``ir.TensorType([n, 16], dtype)``. The Python-side normalizer in
+/// ``pypto.ir.type`` cannot be the sole validator: depending on the Python
+/// version, nanobind construction may bypass its patched ``__init__``. Python
+/// wrappers forward raw extents here so both paths enforce the same contract.
+/// Use one native constructor for constant, symbolic, and mixed shapes so no
+/// homogeneous overload bypasses validation. Elements other than ``Expr`` or
+/// ``int`` (including ``bool``) are rejected with their offending index.
+std::vector<ExprPtr> NormalizeShapeSequence(const nb::sequence& shape) {
+  std::vector<ExprPtr> exprs;
+  exprs.reserve(static_cast<size_t>(nb::len(shape)));
+  size_t index = 0;
+  for (nb::handle dim : shape) {
+    if (nb::isinstance<Expr>(dim)) {
+      exprs.push_back(nb::cast<ExprPtr>(dim));
+    } else if (!nb::isinstance<nb::bool_>(dim) && nb::isinstance<nb::int_>(dim)) {
+      // Validate before casting: PyNumber_Index() converts a bool to 0/1, so a bare
+      // nb::cast<int64_t> would silently accept True/False as an extent, and any
+      // non-int would surface as a context-free `std::bad_cast` RuntimeError. The
+      // same holds for an int outside the int64 range: try_cast reports it so the
+      // diagnostic can name the offending dimension instead.
+      int64_t extent = 0;
+      if (!nb::try_cast<int64_t>(dim, extent)) {
+        throw pypto::ValueError("Shape extent at index " + std::to_string(index) +
+                                " is outside the int64 range (expected Expr | int)");
+      }
+      exprs.push_back(std::make_shared<ConstInt>(extent, DataType::INDEX, Span::unknown()));
+    } else {
+      const nb::str dim_type(nb::getattr(dim.type(), "__name__"));
+      throw pypto::TypeError("Unsupported shape element at index " + std::to_string(index) + ": " +
+                             dim_type.c_str() + " (expected Expr | int)");
+    }
+    ++index;
+  }
+  return exprs;
+}
+
 void BindIR(nb::module_& m) {
   nb::module_ ir = m.def_submodule("ir", "PyPTO IR (Intermediate Representation) module");
+
+  ir.def("_get_a5_c2v_row_tail_box_stride", &cross_core_pipe::GetA5C2VRowTailBoxStride, nb::arg("type"),
+         "Return the box lane stride for an A5 compact FP32 C2V row tail, or None.");
+
+  nb::enum_<HardwareLoopState>(ir, "HardwareLoopState")
+      .value("Eligible", HardwareLoopState::Eligible)
+      .value("Ineligible", HardwareLoopState::Ineligible)
+      .value("Unknown", HardwareLoopState::Unknown);
+  nb::class_<HardwareLoopProfile>(ir, "HardwareLoopProfile")
+      .def(nb::init<>())
+      .def_rw("supported", &HardwareLoopProfile::supported)
+      .def_rw("counter_bits", &HardwareLoopProfile::counter_bits)
+      .def_rw("allow_negative_step", &HardwareLoopProfile::allow_negative_step)
+      .def_rw("max_trip_count", &HardwareLoopProfile::max_trip_count)
+      .def_rw("max_depth", &HardwareLoopProfile::max_depth)
+      .def_rw("max_body_nodes", &HardwareLoopProfile::max_body_nodes)
+      .def_rw("allow_scalar_carry", &HardwareLoopProfile::allow_scalar_carry)
+      .def_rw("allow_reg_carry", &HardwareLoopProfile::allow_reg_carry)
+      .def_rw("allow_tile_carry", &HardwareLoopProfile::allow_tile_carry)
+      .def_rw("allowed_ops", &HardwareLoopProfile::allowed_ops);
+  nb::class_<HardwareLoopQualification>(ir, "HardwareLoopQualification")
+      .def_ro("state", &HardwareLoopQualification::state)
+      .def_ro("reason", &HardwareLoopQualification::reason)
+      .def_ro("trip_count", &HardwareLoopQualification::trip_count)
+      .def_ro("post_iv", &HardwareLoopQualification::post_iv)
+      .def_ro("loop_id", &HardwareLoopQualification::loop_id)
+      .def_ro("lower", &HardwareLoopQualification::lower)
+      .def_ro("upper", &HardwareLoopQualification::upper)
+      .def_ro("step", &HardwareLoopQualification::step);
+  ir.def("analyze_hardware_loop", &AnalyzeHardwareLoop, nb::arg("loop"), nb::arg("profile"));
+  ir.def("analyze_hardware_loops", &AnalyzeHardwareLoops, nb::arg("program"), nb::arg("profile"));
+  ir.def("verify_hardware_loop_requirement", &VerifyHardwareLoopRequirement, nb::arg("loop"),
+         nb::arg("profile"));
 
   // Span - value type, copy semantics
   nb::class_<Span>(ir, "Span", "Source location information tracking file, line, and column positions")
@@ -408,6 +499,24 @@ void BindIR(nb::module_& m) {
   void_type_class.def_static("get", &GetVoidType, "Get the singleton VoidType instance");
   BindFields<VoidType>(void_type_class);
 
+  nb::enum_<RegKind>(ir, "RegKind", "Register descriptor kind")
+      .value("VecReg", RegKind::VecReg, "Vector register holding non-BOOL lanes")
+      .value("MaskReg", RegKind::MaskReg, "Predicate register holding BOOL lanes")
+      .value("UReg", RegKind::UReg, "Linear squeeze-store alignment state");
+  auto reg_type_class = nb::class_<RegType, Type>(ir, "RegType", "Logical register descriptor");
+  // The lane count must be an integer, not text coerced by older nanobind releases.
+  reg_type_class.def(nb::init<int64_t, DataType, RegKind>(), nb::arg("shape").noconvert(), nb::arg("dtype"),
+                     nb::arg("kind"), "Create a register descriptor with a positive logical lane count");
+  reg_type_class.def_static("ureg", &RegType::GetUReg, "Get the type of the linear squeeze-store state.");
+  BindFields<RegType>(reg_type_class);
+  reg_type_class.def_prop_ro(
+      "lanes",
+      [](const RegType& type) -> std::optional<int64_t> {
+        if (type.GetRegKind() == RegKind::UReg) return std::nullopt;
+        return type.GetLanes();
+      },
+      "Logical lane count (alias of shape), or None for UReg");
+
   // ScalarType - const shared_ptr
   auto scalar_type_class = nb::class_<ScalarType, Type>(ir, "ScalarType", "Scalar type representation");
   scalar_type_class.def(nb::init<DataType>(), nb::arg("dtype"), "Create a scalar type");
@@ -463,6 +572,7 @@ void BindIR(nb::module_& m) {
       .value("NZ", TensorLayout::NZ, "NZ layout")
       .value("MX_A_ZZ", TensorLayout::MX_A_ZZ, "MX Left/A scale GM pack (ZZ)")
       .value("MX_B_NN", TensorLayout::MX_B_NN, "MX Right/B scale GM pack (NN)")
+      .value("MX_A_ND", TensorLayout::MX_A_ND, "Row-major MX Left/A scales (TLOAD converts to L1 ZZ)")
       .export_values();
 
   // PadValue enum - must be before both TensorView and TileView since both carry it
@@ -473,15 +583,19 @@ void BindIR(nb::module_& m) {
       .value("min", PadValue::min, "Min value padding")
       .export_values();
 
-  // CachePolicy enum - declared GM cache-access policy for a tensor read.
-  // nb::is_arithmetic like AtomicType: the policy rides the `tile.load` "cache"
+  // CachePolicy enum - semantic GM cache-access policy for reads and writes.
+  // nb::is_arithmetic like AtomicType: the policy rides the transfer's "cache"
   // kwarg as a plain `int`, so the DSL needs `int(policy)` to work.
   nb::enum_<CachePolicy>(ir, "CachePolicy", nb::is_arithmetic(),
-                         "GM cache-access policy declared for a tensor read")
-      .value("DEFAULT", CachePolicy::kDefault, "Ordinary cached GM access")
-      .value("BYPASS", CachePolicy::kBypass,
-             "Streaming access declared to bypass the cache: asserts this tensor has no reuse "
-             "worth caching and that nothing writes those bytes while the kernel runs")
+                         "GM cache policy; supported modes depend on target and transfer direction")
+      .value("DEFAULT", CachePolicy::kDefault)
+      .value("BYPASS", CachePolicy::kBypass)
+      .value("NORMAL_FIRST_VICTIM", CachePolicy::kNormalFirstVictim)
+      .value("NORMAL_LAST_VICTIM", CachePolicy::kNormalLastVictim)
+      .value("NORMAL_PERSISTENT", CachePolicy::kNormalPersistent)
+      .value("NOT_ALLOC_KEEP", CachePolicy::kNotAllocKeep)
+      .value("NOT_ALLOC_CLEAN", CachePolicy::kNotAllocClean)
+      .value("NOT_ALLOC_DROP", CachePolicy::kNotAllocDrop)
       .export_values();
 
   // TensorView - struct for tensor view information - must be before TensorType
@@ -546,20 +660,15 @@ void BindIR(nb::module_& m) {
 
   // TensorType - const shared_ptr
   auto tensor_type_class = nb::class_<TensorType, ShapedType>(ir, "TensorType", "Tensor type representation");
-  tensor_type_class.def(nb::init<const std::vector<ExprPtr>&, DataType, std::optional<MemRefPtr>>(),
-                        nb::arg("shape"), nb::arg("dtype"), nb::arg("memref") = nb::none(),
-                        "Create a tensor type");
-  tensor_type_class.def(nb::init<const std::vector<int64_t>&, DataType, std::optional<MemRefPtr>>(),
-                        nb::arg("shape"), nb::arg("dtype"), nb::arg("memref") = nb::none(),
-                        "Create a tensor type");
+  // A single constructor keeps homogeneous overloads from bypassing validation.
   tensor_type_class.def(
-      nb::init<const std::vector<ExprPtr>&, DataType, std::optional<MemRefPtr>, std::optional<TensorView>>(),
+      "__init__",
+      [](TensorType* self, const nb::sequence& shape, DataType dtype, std::optional<MemRefPtr> memref,
+         std::optional<TensorView> tensor_view) {
+        new (self) TensorType(NormalizeShapeSequence(shape), dtype, memref, tensor_view);
+      },
       nb::arg("shape"), nb::arg("dtype"), nb::arg("memref") = nb::none(), nb::arg("tensor_view") = nb::none(),
-      "Create a tensor type with optional memory reference and tensor view");
-  tensor_type_class.def(
-      nb::init<const std::vector<int64_t>&, DataType, std::optional<MemRefPtr>, std::optional<TensorView>>(),
-      nb::arg("shape"), nb::arg("dtype"), nb::arg("memref") = nb::none(), nb::arg("tensor_view") = nb::none(),
-      "Create a tensor type with constant shape, optional memory reference and tensor view");
+      "Create a tensor type from constant extents, IR expressions, or a mix of both");
   BindFields<TensorType>(tensor_type_class);
 
   // DistributedTensorType - subclass of TensorType used as the param type for
@@ -595,8 +704,8 @@ void BindIR(nb::module_& m) {
       "reference to the source WindowBuffer allocation.");
   dist_tensor_type_class.def(nb::init<std::vector<ExprPtr>, DataType, std::optional<MemRefPtr>,
                                       std::optional<TensorView>, std::optional<WindowBufferPtr>>(),
-                             nb::arg("shape"), nb::arg("dtype"), nb::arg("memref"), nb::arg("tensor_view"),
-                             nb::arg("window_buffer"),
+                             nb::arg("shape"), nb::arg("dtype"), nb::arg("memref").none(),
+                             nb::arg("tensor_view").none(), nb::arg("window_buffer").none(),
                              "Create a distributed tensor type preserving all optional metadata.");
   BindFields<DistributedTensorType>(dist_tensor_type_class);
 
@@ -604,17 +713,14 @@ void BindIR(nb::module_& m) {
   auto tile_type_class =
       nb::class_<TileType, ShapedType>(ir, "TileType", "Tile type representation (multi-dimensional tensor)");
   tile_type_class.def(
-      nb::init<const std::vector<ExprPtr>&, DataType, std::optional<MemRefPtr>, std::optional<TileView>,
-               std::optional<MemorySpace>>(),
+      "__init__",
+      [](TileType* self, const nb::sequence& shape, DataType dtype, std::optional<MemRefPtr> memref,
+         std::optional<TileView> tile_view, std::optional<MemorySpace> memory_space) {
+        new (self) TileType(NormalizeShapeSequence(shape), dtype, memref, tile_view, memory_space);
+      },
       nb::arg("shape"), nb::arg("dtype"), nb::arg("memref") = nb::none(), nb::arg("tile_view") = nb::none(),
       nb::arg("memory_space") = nb::none(),
-      "Create a tile type (supports multi-dimensional tensors; code generation has constraints)");
-  tile_type_class.def(
-      nb::init<const std::vector<int64_t>&, DataType, std::optional<MemRefPtr>, std::optional<TileView>,
-               std::optional<MemorySpace>>(),
-      nb::arg("shape"), nb::arg("dtype"), nb::arg("memref") = nb::none(), nb::arg("tile_view") = nb::none(),
-      nb::arg("memory_space") = nb::none(),
-      "Create a tile type (supports multi-dimensional tensors; code generation has constraints)");
+      "Create a tile type from constant extents, IR expressions, or a mix of both");
   tile_type_class.def(
       "get_effective_tile_view",
       [](const TileType& self) { return tile_view_semantics::GetEffectiveTileView(self); },
@@ -718,6 +824,7 @@ void BindIR(nb::module_& m) {
       .value("Acc", MemorySpace::Acc, "Accumulator buffer")
       .value("Bias", MemorySpace::Bias, "Bias buffer")
       .value("LeftScale", MemorySpace::LeftScale, "L0A-side MX block-scale buffer (A5)")
+      .value("Scaling", MemorySpace::Scaling, "Packed 64-bit Fixpipe control buffer")
       .value("RightScale", MemorySpace::RightScale, "L0B-side MX block-scale buffer (A5)")
       .value("ScalarLocal", MemorySpace::ScalarLocal, "On-core scalar register file / C stack (ArrayType)")
       .export_values();
@@ -753,7 +860,8 @@ void BindIR(nb::module_& m) {
   // CompactMode enum - must be before TileView.
   nb::enum_<CompactMode>(ir, "CompactMode", "Partial-tile compact mode enumeration")
       .value("null", CompactMode::null, "Ordinary non-compact layout")
-      .value("normal", CompactMode::normal, "Compact valid-region layout");
+      .value("normal", CompactMode::normal, "Compact valid-region layout")
+      .value("row_plus_one", CompactMode::row_plus_one, "Vec NZ with one padded row per panel");
 
   // Final device buffer descriptors carry no MemRef or runtime expressions.
   auto buffer_type_class = nb::class_<BufferType, Type>(
@@ -780,6 +888,7 @@ void BindIR(nb::module_& m) {
   // Fields are read-only from Python so that hash and equality remain stable
   // across an instance's lifetime (Python's hash contract). Construct via the
   // constructor, not by mutating fields.
+  // An empty ExprPtr becomes None in Python, which nanobind must accept in both overloads.
   nb::class_<TileView>(
       ir, "TileView",
       "Tile view representation with valid shape, stride, start offset, layouts, fractal, pad, and "
@@ -795,7 +904,7 @@ void BindIR(nb::module_& m) {
            "fractal is a size in bytes, not elements.")
       .def(nb::init<const std::vector<int64_t>&, const std::vector<int64_t>&, ExprPtr, TileLayout, TileLayout,
                     uint64_t, PadValue, CompactMode>(),
-           nb::arg("valid_shape"), nb::arg("stride"), nb::arg("start_offset"),
+           nb::arg("valid_shape"), nb::arg("stride"), nb::arg("start_offset").none(),
            nb::arg("blayout") = TileLayout::row_major, nb::arg("slayout") = TileLayout::none_box,
            nb::arg("fractal") = static_cast<uint64_t>(512), nb::arg("pad") = PadValue::null,
            nb::arg("compact") = CompactMode::null,
@@ -841,6 +950,34 @@ void BindIR(nb::module_& m) {
   comm_layout_mod.attr("WINDOWS_OUT_OFFSET") = pypto::codegen::distributed::comm_layout::kWindowsOutOffset;
   comm_layout_mod.attr("WINDOW_SLOT_STRIDE") = pypto::codegen::distributed::comm_layout::kWindowSlotStride;
   comm_layout_mod.attr("COMM_CTX_SIZE") = pypto::codegen::distributed::comm_layout::kCommCtxSize;
+
+  ir.def(
+      "get_reg_memory_effect",
+      [](const CallPtr& call) {
+        const auto effect = GetRegMemoryEffect(call);
+        nb::dict result;
+        result["target"] = nb::cast(effect.target);
+        result["root"] = nb::cast(effect.root);
+        result["access"] = nb::cast(effect.access);
+        result["begin"] = nb::cast(effect.begin);
+        result["end"] = nb::cast(effect.end);
+        result["mask"] = nb::cast(effect.mask);
+        return result;
+      },
+      nb::arg("call"), "Get load/store/gather/scatter effects; indexed intervals are unknown");
+  ir.def(
+      "get_reg_op_spec",
+      [](const std::string& name) {
+        const auto& spec = OpRegistry::GetInstance().GetEntry(name).GetRegSpec();
+        CHECK(spec.has_value()) << "Expected a register schema";
+        nb::dict result;
+        result["emitter"] = spec->emitter;
+        result["requires_reg_scope"] = spec->requires_reg_scope;
+        result["output_reuses_input_arg"] =
+            nb::cast(OpRegistry::GetInstance().GetEntry(name).GetOutputReusesInputArg());
+        return result;
+      },
+      nb::arg("op_name"), "Get register scope and emitter metadata");
 
   // OpRegistry
   nb::enum_<OpIRStage>(ir, "OpIRStage", "Representation consumed and produced by an operator")
@@ -954,9 +1091,22 @@ void BindIR(nb::module_& m) {
       nb::arg("op_name"), "Get an operator instance by name");
 
   ir.def(
+      "get_op_tuple_result_aliases",
+      [](const std::string& op_name) {
+        return OpRegistry::GetInstance().GetEntry(op_name).GetTupleResultAliases();
+      },
+      nb::arg("op_name"), "Map tuple result indices to the input tensor arguments they alias.");
+  ir.def(
       "get_op_output_arity",
       [](const std::string& op_name) { return OpRegistry::GetInstance().GetEntry(op_name).GetOutputArity(); },
       nb::arg("op_name"), "Number of SSA results (0 means VoidType, >1 means TupleType)");
+
+  ir.def(
+      "get_op_mutable_session_arg",
+      [](const std::string& op_name) {
+        return OpRegistry::GetInstance().GetEntry(op_name).GetMutableSessionArg();
+      },
+      nb::arg("op_name"), "Index of the mutable AsyncSession argument, if present.");
 
   ir.def(
       "op_arg_is_workspace",
@@ -1022,7 +1172,8 @@ void BindIR(nb::module_& m) {
 
   nb::enum_<WriteChannel>(ir, "WriteChannel", "The hardware path an operator's writes travel")
       .value("Dma", WriteChannel::Dma, "MTE3 / DMA store path")
-      .value("Scalar", WriteChannel::Scalar, "Scalar D-cache write path");
+      .value("Scalar", WriteChannel::Scalar, "Scalar D-cache write path")
+      .value("Simt", WriteChannel::Simt, "SIMT lane store path");
 
   ir.def(
       "get_op_arg_effect",
@@ -1299,7 +1450,8 @@ void BindIR(nb::module_& m) {
       nb::arg("op"), nb::arg("args"), nb::arg("kwargs"), nb::arg("attrs").none(), nb::arg("type"),
       nb::arg("span"),
       "Create a function call expression with kwargs and explicit attrs map and type. "
-      "Reserved attrs keys: 'arg_directions' -> list[ArgDirection].");
+      "Reserved attrs keys: 'arg_directions' -> list[ArgDirection], 'worker' -> Expr. Legacy 'device' "
+      "placement attrs normalize to 'worker'.");
 
   BindFields<Call>(call_class);
 
@@ -1331,7 +1483,8 @@ void BindIR(nb::module_& m) {
       "allow_early_resolve opts this task in as a speculative early-dispatch producer. "
       "predicate is an optional comparison Expr (e.g. Gt(tensor.read(t, [i]), 0)) the scheduler "
       "evaluates at the dispatch point; omit it for an unconditional dispatch. "
-      "Reserved attrs keys: 'arg_directions' -> list[ArgDirection].");
+      "Reserved attrs keys: 'arg_directions' -> list[ArgDirection], 'worker' -> Expr. Legacy 'device' "
+      "placement attrs normalize to 'worker'.");
 
   BindFields<Submit>(submit_class);
 
@@ -1345,12 +1498,16 @@ void BindIR(nb::module_& m) {
         result[key.c_str()] = AnyCast<bool>(value, "converting to Python: " + key);
       } else if (value.type() == typeid(std::string)) {
         result[key.c_str()] = AnyCast<std::string>(value, "converting to Python: " + key);
+      } else if (value.type() == typeid(AccPushEpilogue)) {
+        result[key.c_str()] = nb::cast(AnyCast<AccPushEpilogue>(value));
       } else if (value.type() == typeid(double)) {
         result[key.c_str()] = AnyCast<double>(value, "converting to Python: " + key);
       } else if (value.type() == typeid(float)) {
         result[key.c_str()] = AnyCast<float>(value, "converting to Python: " + key);
       } else if (value.type() == typeid(DataType)) {
         result[key.c_str()] = AnyCast<DataType>(value, "converting to Python: " + key);
+      } else if (value.type() == typeid(SimtAxis)) {
+        result[key.c_str()] = AnyCast<SimtAxis>(value, "converting to Python: " + key);
       } else if (value.type() == typeid(MemorySpace)) {
         result[key.c_str()] = AnyCast<MemorySpace>(value, "converting to Python: " + key);
       } else if (value.type() == typeid(TensorLayout)) {
@@ -1412,7 +1569,7 @@ void BindIR(nb::module_& m) {
         // Used by ScopeStmt attrs["task_id_var"] (single producer TaskId Var).
         result[key.c_str()] = nb::cast(AnyCast<VarPtr>(value, "converting to Python: " + key));
       } else if (value.type() == typeid(ExprPtr)) {
-        // IR expressions stored in attrs (e.g. attrs["device"] and
+        // IR expressions stored in attrs (e.g. attrs["worker"] and
         // attrs["core_num"] on Orchestration dispatch calls).
         result[key.c_str()] = nb::cast(AnyCast<ExprPtr>(value, "converting to Python: " + key));
       }
@@ -1531,54 +1688,58 @@ void BindIR(nb::module_& m) {
 
 #undef BIND_UNARY_EXPR
 
-  // Bind structural hash and equality functions
-  // structural_hash overloads share the same auto-mapping semantics:
-  //   enable_auto_mapping=True  -> variable names are ignored (x+1 and y+1 hash the same)
-  //   enable_auto_mapping=False -> variable identity is preserved deterministically
-  ir.def("structural_hash", static_cast<uint64_t (*)(const IRNodePtr&, bool)>(&structural_hash),
-         nb::arg("node"), nb::arg("enable_auto_mapping") = false,
-         "Compute deterministic structural hash of an IR node (ignores Span). "
-         "If enable_auto_mapping=True, variable names are ignored (e.g., x+1 and y+1 hash the same). "
-         "If enable_auto_mapping=False (default), different variable objects produce different hashes.");
-  ir.def("structural_hash", static_cast<uint64_t (*)(const TypePtr&, bool)>(&structural_hash),
-         nb::arg("type"), nb::arg("enable_auto_mapping") = false,
-         "Compute deterministic structural hash of a type. "
-         "enable_auto_mapping only affects variables embedded in the type (e.g., shape expressions).");
+  static nb::exception<StructuralComparisonUnsupported> unsupported(ir, "StructuralComparisonUnsupported",
+                                                                    PyExc_TypeError);
+  nb::register_exception_translator([](const std::exception_ptr& error, void*) {
+    try {
+      if (error) std::rethrow_exception(error);
+    } catch (const StructuralComparisonUnsupported& e) {
+      nb::object instance = nb::borrow<nb::object>(unsupported.ptr())(e.what());
+      instance.attr("reason") = nb::str(e.reason().c_str());
+      instance.attr("field_path") = nb::str(e.field_path().c_str());
+      PyErr_SetObject(unsupported.ptr(), instance.ptr());
+    }
+  });
 
-  ir.def("structural_equal",
-         static_cast<bool (*)(const IRNodePtr&, const IRNodePtr&, bool)>(&structural_equal), nb::arg("lhs"),
-         nb::arg("rhs"), nb::arg("enable_auto_mapping") = false,
-         "Check if two IR nodes are structurally equal. "
-         "Ignores source location (Span). Returns True if IR nodes have identical structure. "
-         "If enable_auto_mapping=True, automatically map variables (e.g., x+1 equals y+1). "
-         "If enable_auto_mapping=False (default), variable objects must be exactly the same (not just same "
-         "name).");
-  ir.def("structural_equal", static_cast<bool (*)(const TypePtr&, const TypePtr&, bool)>(&structural_equal),
-         nb::arg("lhs"), nb::arg("rhs"), nb::arg("enable_auto_mapping") = false,
-         "Check if two types are structurally equal. "
-         "Ignores source location (Span). Returns True if types have identical structure. "
-         "If enable_auto_mapping=True, automatically map variables (e.g., x+1 equals y+1). "
-         "If enable_auto_mapping=False (default), variable objects must be exactly the same (not just same "
-         "name).");
+  auto bind_comparison = [&](auto pointer) {
+    using Ptr = decltype(pointer);
+    ir.def(
+        "structural_hash",
+        [](const Ptr& node, bool auto_mapping) { return structural_hash(node, auto_mapping); },
+        nb::arg("node"), nb::arg("enable_auto_mapping") = false,
+        "Hash IR structure with the same variable policy as structural_equal. "
+        "Definitions are alpha-renamed; free variables preserve identity unless auto-mapping is enabled. "
+        "Compares exact dtype and float bits, including attached storage.");
+    ir.def(
+        "structural_equal",
+        [](const Ptr& lhs, const Ptr& rhs, bool auto_mapping) {
+          return structural_equal(lhs, rhs, auto_mapping);
+        },
+        nb::arg("lhs"), nb::arg("rhs"), nb::arg("enable_auto_mapping") = false,
+        "Compare IR structure, ignoring source locations and bound names. "
+        "Free variables preserve identity unless auto-mapping is enabled. "
+        "Compares exact dtype, float bits, operator kind and semantic fields.");
+    ir.def(
+        "assert_structural_equal",
+        [](const Ptr& lhs, const Ptr& rhs, bool auto_mapping) {
+          assert_structural_equal(lhs, rhs, auto_mapping);
+        },
+        nb::arg("lhs"), nb::arg("rhs"), nb::arg("enable_auto_mapping") = false,
+        "Assert structural equality under the same policy as structural_equal. "
+        "Raises ValueError with a mismatch path, or StructuralComparisonUnsupported.");
+  };
+  bind_comparison(IRNodePtr{});
+  bind_comparison(TypePtr{});
+  // Preserve the original Type overload's keyword spelling as well as node=.
+  ir.def(
+      "structural_hash",
+      [](const TypePtr& type, bool auto_mapping) { return structural_hash(type, auto_mapping); },
+      nb::arg("type"), nb::arg("enable_auto_mapping") = false);
 
-  ir.def("assert_structural_equal",
-         static_cast<void (*)(const IRNodePtr&, const IRNodePtr&, bool)>(&assert_structural_equal),
-         nb::arg("lhs"), nb::arg("rhs"), nb::arg("enable_auto_mapping") = false,
-         "Assert two IR nodes are structurally equal. "
-         "Raises ValueError with detailed error message showing the first mismatch location if they differ. "
-         "Ignores source location (Span). "
-         "If enable_auto_mapping=True, automatically map variables (e.g., x+1 equals y+1). "
-         "If enable_auto_mapping=False (default), variable objects must be exactly the same (not just same "
-         "name).");
-  ir.def("assert_structural_equal",
-         static_cast<void (*)(const TypePtr&, const TypePtr&, bool)>(&assert_structural_equal),
-         nb::arg("lhs"), nb::arg("rhs"), nb::arg("enable_auto_mapping") = false,
-         "Assert two types are structurally equal. "
-         "Raises ValueError with detailed error message showing the first mismatch location if they differ. "
-         "Ignores source location (Span). "
-         "If enable_auto_mapping=True, automatically map variables (e.g., x+1 equals y+1). "
-         "If enable_auto_mapping=False (default), variable objects must be exactly the same (not just same "
-         "name).");
+  ir.def("_without_type_memref", &CloneTypeWithoutMemRef, nb::arg("type"),
+         "Remove binding-owned allocation annotations for explicit value-type compatibility checks.");
+  ir.def("verify_structural_bindings", &verify_structural_bindings, nb::arg("node"),
+         "Verify binding visibility and unique definitions; comparison itself does not validate IR.");
 
   // Serialization functions
   ir.def(
@@ -1663,6 +1824,10 @@ void BindIR(nb::module_& m) {
              "Software-pipelined loop (pre-lowering user marker + transient post-lowering marker)")
       .export_values();
 
+  nb::enum_<HardwareLoopPolicy>(ir, "HardwareLoopPolicy", "Hardware loop intent")
+      .value("Auto", HardwareLoopPolicy::Auto, "Use the default hardware-loop lowering policy")
+      .value("Require", HardwareLoopPolicy::Require, "Require hardware-loop lowering");
+
   // ForStmt - const shared_ptr
   auto for_stmt_class = nb::class_<ForStmt, Stmt>(
       ir, "ForStmt", "For loop statement: for loop_var in range(start, stop, step): body");
@@ -1671,14 +1836,15 @@ void BindIR(nb::module_& m) {
       [](ForStmt* self, const VarPtr& loop_var, const ExprPtr& start, const ExprPtr& stop,
          const ExprPtr& step, const std::vector<IterArgPtr>& iter_args, const StmtPtr& body,
          const std::vector<VarPtr>& return_vars, const Span& span, ForKind kind,
-         const nb::object& attrs_or_none) {
+         const nb::object& attrs_or_none, HardwareLoopPolicy hardware_loop_policy) {
         auto attrs = ConvertAttrsFromPython(attrs_or_none);
-        new (self)
-            ForStmt(loop_var, start, stop, step, iter_args, body, return_vars, span, kind, std::move(attrs));
+        new (self) ForStmt(loop_var, start, stop, step, iter_args, body, return_vars, span, kind,
+                           std::move(attrs), {}, hardware_loop_policy);
       },
       nb::arg("loop_var"), nb::arg("start"), nb::arg("stop"), nb::arg("step"), nb::arg("iter_args"),
       nb::arg("body"), nb::arg("return_vars"), nb::arg("span"), nb::arg("kind") = ForKind::Sequential,
-      nb::arg("attrs") = nb::none(), "Create a for loop statement");
+      nb::arg("attrs") = nb::none(), nb::arg("hardware_loop_policy") = HardwareLoopPolicy::Auto,
+      "Create a for loop statement");
   BindFields<ForStmt>(for_stmt_class);
   // Custom attrs property: convert vector<pair<string, any>> to Python dict
   for_stmt_class.def_prop_ro(
@@ -1686,8 +1852,8 @@ void BindIR(nb::module_& m) {
       [](const ForStmtPtr& self) {
         nb::dict result;
         for (const auto& [key, value] : self->attrs_) {
-          result[key.c_str()] = AnyToPyObject<int, bool, std::string, double, float, DataType, MemorySpace,
-                                              TensorLayout, TileLayout, PadValue>(value, key);
+          result[key.c_str()] = AnyToPyObject<int, bool, std::string, double, float, DataType, SimtAxis,
+                                              MemorySpace, TensorLayout, TileLayout, PadValue>(value, key);
         }
         return result;
       },
@@ -1713,6 +1879,7 @@ void BindIR(nb::module_& m) {
              "Comm-domain scope (with orch.allocate_domain(...) wrapper for host_orch window buffers)")
       .value("SplitAiv", ScopeKind::SplitAiv, "Explicit AIV-split region (pl.split_aiv)")
       .value("Graph", ScopeKind::Graph, "Recordable orchestration region (pl.graph)")
+      .value("Reg", ScopeKind::Reg, "Register lexical region")
       .export_values();
 
   // SplitMode enum
@@ -1744,6 +1911,10 @@ void BindIR(nb::module_& m) {
       "Combine mode for global-memory writes — pld.tensor.put (TPUT) and tile.store (TSTORE)")
       .value("None_", AtomicType::kNone, "Plain store — overwrite the destination")
       .value("Add", AtomicType::kAdd, "Atomically add the source data into the destination");
+
+  nb::enum_<CommEngine>(ir, "CommEngine", nb::is_arithmetic(),
+                        "Async communication engine for pld.tensor.put_async / get_async")
+      .value("URMA", CommEngine::kURMA, "A5 URMA remote transfer (V1 accepts this engine only)");
 
   nb::enum_<AccPhase>(ir, "AccPhase", nb::is_arithmetic(),
                       "Producer-side unit-flag phase for GEMV accumulator operations")
@@ -1809,6 +1980,25 @@ void BindIR(nb::module_& m) {
         return kwargs_to_pydict(self->attrs_);
       },
       scope_attrs_doc);
+
+  auto reg_scope_stmt_class =
+      nb::class_<RegScopeStmt, ScopeStmt>(ir, "RegScopeStmt", "Register lexical scope");
+  reg_scope_stmt_class.def(
+      "__init__",
+      [](RegScopeStmt* self, std::string name_hint, const StmtPtr& body, const Span& span,
+         std::vector<std::string> leading_comments, const nb::object& attrs) {
+        new (self) RegScopeStmt(std::move(name_hint), body, span, std::move(leading_comments),
+                                ConvertAttrsFromPython(attrs));
+      },
+      nb::arg("name_hint"), nb::arg("body"), nb::arg("span"),
+      nb::arg("leading_comments") = std::vector<std::string>{}, nb::arg("attrs") = nb::none(),
+      "Create a register lexical scope statement");
+  BindFields<RegScopeStmt>(reg_scope_stmt_class);
+  reg_scope_stmt_class.def_prop_ro(
+      "attrs", [kwargs_to_pydict](const RegScopeStmtPtr& self) { return kwargs_to_pydict(self->attrs_); },
+      scope_attrs_doc);
+  reg_scope_stmt_class.def_prop_ro("auto_sync", &RegScopeStmt::AutoSync,
+                                   "Whether PTOAS automatic vecscope synchronization is enabled");
 
   // GraphScopeStmt
   auto graph_scope_stmt_class = nb::class_<GraphScopeStmt, ScopeStmt>(
@@ -1907,11 +2097,16 @@ void BindIR(nb::module_& m) {
       "buffers=[...]) as __comm_d<n>:`. Synthesized by MaterializeCommDomainScopes pass; no user DSL "
       "surface.");
   comm_domain_scope_stmt_class.def(
-      nb::init<std::vector<int64_t>, std::vector<WindowBufferPtr>, std::string, const StmtPtr&,
-               const Span&>(),
+      "__init__",
+      [](CommDomainScopeStmt* self, std::vector<int64_t> devices, std::vector<WindowBufferPtr> slots,
+         std::string name_hint, const StmtPtr& body, const Span& span, std::vector<std::string> engines) {
+        new (self) CommDomainScopeStmt(std::move(devices), std::move(slots), std::move(name_hint), body, span,
+                                       std::vector<std::string>{},
+                                       std::vector<std::pair<std::string, std::any>>{}, std::move(engines));
+      },
       nb::arg("devices"), nb::arg("slots"), nb::arg("name_hint") = "", nb::arg("body"), nb::arg("span"),
-      "Create a CommDomain scope statement. ``devices`` empty = all devices (resolved to "
-      "*range(world_size) at codegen).");
+      nb::arg("engines") = std::vector<std::string>{},
+      "Create a CommDomain scope with explicit async workspace engines.");
   BindFields<CommDomainScopeStmt>(comm_domain_scope_stmt_class);
   comm_domain_scope_stmt_class.def_prop_ro(
       "attrs",
@@ -1938,6 +2133,21 @@ void BindIR(nb::module_& m) {
       },
       nb::arg("index"), "Get statement by index, supports negative indexing");
   BindFields<SeqStmts>(seq_stmts_class);
+
+  auto simt_scope_class = nb::class_<SimtScopeStmt, Stmt>(
+      ir, "SimtScopeStmt", "Transient per-thread SIMT region with implicit captures");
+  simt_scope_class.def(nb::init<std::vector<ExprPtr>, StmtPtr, Span, std::vector<VarPtr>>(),
+                       nb::arg("block_dims"), nb::arg("body"), nb::arg("span"),
+                       nb::arg("private_scalars") = std::vector<VarPtr>{});
+  BindFields<SimtScopeStmt>(simt_scope_class);
+
+  auto simt_launch_class = nb::class_<SimtLaunchStmt, Stmt>(
+      ir, "SimtLaunchStmt", "Launch a void SIMT helper and define updated storage results");
+  simt_launch_class.def(nb::init<GlobalVarPtr, std::vector<ExprPtr>, std::vector<ExprPtr>,
+                                 std::vector<VarPtr>, std::vector<int>, Span>(),
+                        nb::arg("callee"), nb::arg("block_dims"), nb::arg("args"), nb::arg("results"),
+                        nb::arg("result_param_indices"), nb::arg("span"));
+  BindFields<SimtLaunchStmt>(simt_launch_class);
 
   // EvalStmt - const shared_ptr
   auto eval_stmt_class = nb::class_<EvalStmt, Stmt>(ir, "EvalStmt", "Evaluation statement: expr");
@@ -1972,6 +2182,20 @@ void BindIR(nb::module_& m) {
       .value("Functional", FunctionIRStage::Functional, "Tensor/Tile value semantics (default)")
       .value("Buffer", FunctionIRStage::Buffer, "Explicit storage handles and destination writes");
 
+  nb::class_<SimtParamAccess>(ir, "SimtParamAccess")
+      .def_ro("reads", &SimtParamAccess::reads)
+      .def_ro("writes", &SimtParamAccess::writes);
+  nb::class_<SimtResources>(ir, "SimtResources")
+      .def_ro("max_threads", &SimtResources::max_threads)
+      .def_ro("max_regs", &SimtResources::max_regs);
+  ir.def("analyze_simt_access", &AnalyzeSimtAccess, nb::arg("function"));
+  ir.def("infer_simt_resources", &InferSimtResources, nb::arg("launch"));
+
+  nb::enum_<SimtAxis>(ir, "SimtAxis", "Compile-time SIMT query axis")
+      .value("X", SimtAxis::X)
+      .value("Y", SimtAxis::Y)
+      .value("Z", SimtAxis::Z);
+
   // FunctionType enum
   nb::enum_<FunctionType>(ir, "FunctionType", "Function type classification")
       .value("Opaque", FunctionType::Opaque, "Unspecified function type (default)")
@@ -1983,6 +2207,8 @@ void BindIR(nb::module_& m) {
       .value("Spmd", FunctionType::Spmd, "SPMD data-parallel dispatch")
       .value("Inline", FunctionType::Inline, "Whole-body substitution at every call site")
       .value("Graph", FunctionType::Graph, "Recordable/replayable orchestration fragment")
+      .value("VF", FunctionType::VF, "Synchronous register device helper")
+      .value("SIMT", FunctionType::SIMT, "Per-thread device helper launched inside an AIV task")
       .export_values();
 
   // Level enum — hierarchy level in the Linqu machine model
@@ -2038,6 +2264,7 @@ void BindIR(nb::module_& m) {
   // (ir.ArgDirection.InOut) to keep the two direction models cleanly separated.
 
   // IsInCoreType helper
+  ir.def("is_device_function_type", &IsDeviceFunctionType, nb::arg("func_type"));
   ir.def("is_incore_type", &IsInCoreType, nb::arg("func_type"),
          "Check if a FunctionType is an InCore variant (InCore, AIC, or AIV)");
 
@@ -2144,9 +2371,10 @@ void BindIR(nb::module_& m) {
       "the exact mirror of how MemRef carries (base, byte_offset, size) under MemRefType. "
       "Constructed by the comm-collection pass; the alloc op's LHS at parse time is a "
       "plain Var(PtrType).");
-  window_buffer_class.def(nb::init<VarPtr, ExprPtr, bool, bool, Span>(), nb::arg("base"), nb::arg("size"),
-                          nb::arg("load_from_host") = false, nb::arg("store_to_host") = false,
-                          nb::arg("span") = Span::unknown(),
+  window_buffer_class.def(nb::init<VarPtr, ExprPtr, bool, bool, Span, std::string, std::string>(),
+                          nb::arg("base"), nb::arg("size"), nb::arg("load_from_host") = false,
+                          nb::arg("store_to_host") = false, nb::arg("span") = Span::unknown(),
+                          nb::arg("memory_source") = "device", nb::arg("init") = "",
                           "Create a WindowBuffer wrapping the given Ptr Var. The buffer's "
                           "runtime-unique identifier flows through the inherited "
                           "Var.name_hint (taken from base.name_hint).");
@@ -2346,8 +2574,8 @@ void BindIR(nb::module_& m) {
               // Convert kwargs to Python list of (key, value) tuples
               nb::list py_kwargs_list;
               for (const auto& [key, val] : kwargs) {
-                nb::object py_val = AnyToPyObject<DataType, MemorySpace, TensorLayout, PadValue, bool, int,
-                                                  std::string, double>(val, key);
+                nb::object py_val = AnyToPyObject<DataType, SimtAxis, MemorySpace, TensorLayout, PadValue,
+                                                  bool, int, std::string, double>(val, key);
                 nb::tuple pair = nb::make_tuple(nb::cast(key), py_val);
                 py_kwargs_list.append(pair);
               }
@@ -2458,9 +2686,15 @@ void BindIR(nb::module_& m) {
       "the traversal. Seeded entries from var_map are NOT included — use the\n"
       "caller's own substitution map for those.");
 
+  ir.def("returned_param_indices", &return_lineage::ReturnedParamIndices, nb::arg("func"), nb::arg("program"),
+         "Trace each return to its external parameter.");
+
   // Cross-function call return type deduction
+  ir.def("make_call_result_type", &MakeCallResultType, nb::arg("return_types"), nb::arg("is_submit") = false,
+         "Pack declared results into a Call or Submit type without flattening nested tuples.");
+
   ir.def("deduce_call_return_type", &DeduceCallReturnType, nb::arg("callee_params"), nb::arg("args"),
-         nb::arg("return_types"),
+         nb::arg("return_types"), nb::arg("is_inline") = false,
          "Deduce return types for a cross-function call by substituting "
          "dynamic shape variables from callee params with actual arg shapes.");
 }

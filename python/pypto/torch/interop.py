@@ -16,14 +16,24 @@ protection belong to the launch adapter, not to these Python frames.
 
 import ctypes
 import importlib
+import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, cast
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
-from pypto.ir.param_info import _DATATYPE_TO_CTYPE, ParamInfo, _to_torch_dtype, bind_complete_args
+from pypto.ir.param_info import (
+    _DATATYPE_TO_CTYPE,
+    ParamInfo,
+    _matches_torch_dtype,
+    _to_torch_dtype,
+    bind_complete_args,
+    block_nz_shape,
+    validate_parameter_names,
+    validate_return_aliases,
+)
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
 
@@ -82,6 +92,9 @@ class CallFrame:
     stream: Any = field(repr=False, compare=False)
     return_tensors: tuple[torch.Tensor, ...] = field(repr=False, compare=False)
 
+    # External mapping handles can outlive their Tensor storage owners.
+    owners: tuple[Any, ...] = field(default=(), repr=False, compare=False)
+
     def alias_result(self) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
         """Return the exact externally supplied objects named by return aliases."""
         if not self.return_tensors:
@@ -97,15 +110,26 @@ def _load_torch_npu() -> Any:
         raise RuntimeError("Describing NPU calls requires a compatible torch_npu installation") from exc
 
 
-def _scalar_value(value: Any, info: ParamInfo) -> int | float | bool:
-    """Copy a scalar using the same ctypes representation as program parameters."""
-    ctype = _DATATYPE_TO_CTYPE.get(str(info.dtype))
+def _native_storage_shape(tensor: torch.Tensor) -> tuple[int, ...]:
+    """Query physical NZ dimensions only when the optional native adapter is needed."""
+    native = importlib.import_module("pypto._torch_npu")
+    return tuple(native.storage_shape(tensor))
+
+
+def _scalar_value(
+    value: Any, info: ParamInfo, ctype: "type[ctypes._SimpleCData[Any]] | None" = None
+) -> int | float | bool:
+    """Validate and copy a scalar, reusing the real-call signature's resolved type."""
+    # Fake/Meta registration also uses this validator without a CallSignature.
     if ctype is None:
-        raise TypeError(f"Parameter {info.name!r} has unsupported scalar dtype {info.dtype}")
+        ctype = _DATATYPE_TO_CTYPE.get(str(info.dtype))
+        if ctype is None:
+            raise TypeError(f"Parameter {info.name!r} has unsupported scalar dtype {info.dtype}")
     if isinstance(value, ctypes._SimpleCData):
-        if type(value) is not ctype:
-            raise TypeError(f"Parameter {info.name!r} expects {ctype.__name__}, got {type(value).__name__}")
-        value = value.value
+        cdata = cast("ctypes._SimpleCData[Any]", value)
+        if type(cdata) is not ctype:
+            raise TypeError(f"Parameter {info.name!r} expects {ctype.__name__}, got {type(cdata).__name__}")
+        value = cdata.value
     if ctype is ctypes.c_bool:
         if type(value) is not bool:
             raise TypeError(f"Parameter {info.name!r} expects bool, got {type(value).__name__}")
@@ -122,7 +146,10 @@ def _scalar_value(value: Any, info: ParamInfo) -> int | float | bool:
             raise ValueError(
                 f"Parameter {info.name!r} expects {info.dtype} in [{minimum}, {maximum}], got {value}"
             )
-    return ctype(value).value
+    converted = ctype(value).value
+    if ctype in (ctypes.c_float, ctypes.c_double) and math.isfinite(value) and not math.isfinite(converted):
+        raise ValueError(f"Parameter {info.name!r} overflows {info.dtype}: {value}")
+    return converted
 
 
 def _validate_tensor(tensor: Any, info: ParamInfo, dtype: torch.dtype) -> None:
@@ -142,8 +169,9 @@ def _validate_tensor(tensor: Any, info: ParamInfo, dtype: torch.dtype) -> None:
         raise ValueError(f"Parameter {info.name!r} has an unresolved conjugate or negative view")
     if tensor.requires_grad and torch.is_grad_enabled():
         raise ValueError(f"Parameter {info.name!r} requires gradients; this adapter has no autograd contract")
-    if tensor.dtype != dtype:
+    if not _matches_torch_dtype(info.dtype, tensor.dtype):
         raise TypeError(f"Parameter {info.name!r} expects dtype {dtype}, got {tensor.dtype}")
+    # Torch uses the logical signature; only assembly sees blocked NZ dimensions.
     shape = tuple(tensor.shape)
     assert info.shape is not None
     if len(shape) != len(info.shape) or any(
@@ -152,17 +180,48 @@ def _validate_tensor(tensor: Any, info: ParamInfo, dtype: torch.dtype) -> None:
         raise ValueError(f"Parameter {info.name!r} expects shape {tuple(info.shape)}, got {shape}")
 
 
-def _describe_tensor(tensor: torch.Tensor, info: ParamInfo, index: int, npu: Any) -> TensorArgument:
-    """Capture a contiguous base-format view without moving or normalizing it."""
-    tensor_format = int(npu.get_npu_format(tensor))
-    if tensor_format not in (0, 2):
+def _describe_tensor(
+    tensor: torch.Tensor,
+    info: ParamInfo,
+    index: int,
+    npu: Any,
+    platform: str | None,
+    *,
+    raw_nd: bool = False,
+) -> TensorArgument:
+    """Borrow a base-format view or explicitly declared native NZ input without conversion."""
+    # SHMEM's byte allocation has generic StorageImpl, without NPUStorageDesc.
+    # Its validated contiguous views are ND; querying an NPU descriptor is invalid.
+    tensor_format = 2 if raw_nd else int(npu.get_npu_format(tensor))
+    native_nz = tensor_format == 29 and info.layout == "NZ" and platform == "a2a3"
+    if tensor_format not in (0, 2) and not native_nz:
         raise ValueError(
             f"Parameter {info.name!r} requires base format NCHW (0) or ND (2), got {tensor_format}"
+        )
+    if info.layout == "NZ" and not native_nz:
+        raise ValueError(
+            f"Parameter {info.name!r} declares NZ but has format {tensor_format}; "
+            "borrowed execution requires native NZ storage and never converts layouts"
         )
     storage = tensor.untyped_storage()
     pointer, base = tensor.data_ptr(), storage.data_ptr()
     offset, itemsize = int(tensor.storage_offset()), tensor.element_size()
     nbytes, capacity = tensor.numel() * itemsize, storage.nbytes()
+    if native_nz:
+        if info.direction != ParamDirection.In or tensor.dtype not in (
+            torch.float16,
+            torch.bfloat16,
+            torch.int8,
+        ):
+            raise ValueError(f"Parameter {info.name!r}: native NZ requires a read-only FP16/BF16/INT8 input")
+        expected = block_nz_shape(tuple(tensor.shape), tensor.dtype)
+        physical = _native_storage_shape(tensor)
+        normalized = [math.prod(physical[:-4]), *physical[-4:]]
+        if len(physical) < 4 or normalized != expected or offset != 0 or capacity != nbytes:
+            raise ValueError(
+                f"Parameter {info.name!r}: native NZ requires complete unpadded storage; "
+                f"physical={physical}, expected={tuple(expected)}, offset={offset}, capacity={capacity}"
+            )
     # Empty slices may have offsets beyond capacity because they access no elements.
     if offset < 0 or (nbytes and offset * itemsize + nbytes > capacity):
         raise ValueError(f"Parameter {info.name!r} has a view outside its storage bounds")
@@ -170,7 +229,10 @@ def _describe_tensor(tensor: torch.Tensor, info: ParamInfo, index: int, npu: Any
         raise ValueError(
             f"Parameter {info.name!r} has an invalid logical data pointer for its storage offset"
         )
-    device = tensor.device.index
+    # torch's stubs type device.index as ``int`` and pyright narrows on
+    # assignment, but it is None at runtime for an unindexed device ("cpu",
+    # "npu"); the cast keeps the guard below meaningful.
+    device = cast("int | None", tensor.device.index)
     if device is None or device < 0:
         raise ValueError(f"Parameter {info.name!r} requires an indexed NPU device, got {tensor.device}")
     metadata = TensorMetadata(
@@ -198,7 +260,8 @@ def _validate_aliases(tensors: Sequence[TensorArgument]) -> None:
         m = tensor.metadata
         if not m.nbytes:
             continue
-        key = (m.data_ptr, m.nbytes, m.shape, m.strides, str(m.dtype))
+        # Exact byte aliases may have different dtype and shape interpretations.
+        key = (m.data_ptr, m.nbytes)
         writable = m.direction != ParamDirection.In
         previous = views.get(key)
         views[key] = (m, writable or (previous is not None and previous[1]))
@@ -225,29 +288,28 @@ class CallSignature:
         *,
         return_aliases: Sequence[int] = (),
         caller_name: str = "torch call",
+        platform: str | None = None,
     ) -> None:
-        """Copy stable parameter metadata and validate declared return aliases."""
-        self._params = tuple(
-            ParamInfo(p.name, p.direction, list(p.shape) if p.shape is not None else None, p.dtype)
-            for p in params
-        )
+        """Retain immutable parameter metadata and validate declared return aliases."""
+        self._params = tuple(params)
         self._caller_name = caller_name
+        self._platform = platform
         self._return_aliases = tuple(return_aliases)
+        validate_parameter_names(self._params)
+        validate_return_aliases(self._params, self._return_aliases)
         self._torch_dtypes = tuple(_to_torch_dtype(p.dtype) for p in self._params)
-        for p, dtype in zip(self._params, self._torch_dtypes, strict=True):
+        self._scalar_ctypes = tuple(
+            _DATATYPE_TO_CTYPE.get(str(p.dtype)) if p.shape is None else None for p in self._params
+        )
+        for p, dtype, ctype in zip(self._params, self._torch_dtypes, self._scalar_ctypes, strict=True):
             if p.shape is not None and dtype is None:
                 raise TypeError(f"Parameter {p.name!r} has unsupported tensor dtype {p.dtype}")
-            if p.shape is None and str(p.dtype) not in _DATATYPE_TO_CTYPE:
+            if p.shape is None and ctype is None:
                 raise TypeError(f"Parameter {p.name!r} has unsupported scalar dtype {p.dtype}")
-        for index in self._return_aliases:
-            if (
-                type(index) is not int
-                or not 0 <= index < len(self._params)
-                or self._params[index].shape is None
-            ):
-                raise ValueError(f"Return alias must reference a tensor parameter, got {index!r}")
 
-    def describe_call(self, args: Sequence[Any]) -> CallFrame:
+    def describe_call(
+        self, args: Sequence[Any], *, _raw_nd_tensors: Sequence[torch.Tensor] = ()
+    ) -> CallFrame:
         """Validate all arguments, then capture this call's device, stream and owners.
 
         Does not allocate output tensors, convert layouts, initialize a Worker,
@@ -256,9 +318,12 @@ class CallSignature:
         bound = bind_complete_args(args, self._params, caller_name=self._caller_name)
         scalars: list[ScalarArgument] = []
         device_indices: set[int | None] = set()
-        for index, (arg, info, dtype) in enumerate(zip(bound, self._params, self._torch_dtypes, strict=True)):
+        for index, (arg, info, dtype, ctype) in enumerate(
+            zip(bound, self._params, self._torch_dtypes, self._scalar_ctypes, strict=True)
+        ):
             if info.shape is None:
-                scalars.append(ScalarArgument(info.name, index, info.dtype, _scalar_value(arg, info)))
+                assert ctype is not None
+                scalars.append(ScalarArgument(info.name, index, info.dtype, _scalar_value(arg, info, ctype)))
             else:
                 assert dtype is not None
                 _validate_tensor(arg, info, dtype)
@@ -266,8 +331,16 @@ class CallSignature:
         if len(device_indices) > 1:
             raise ValueError(f"{self._caller_name} requires one NPU device, got {device_indices}")
         npu = _load_torch_npu()
+        raw_ids = {id(tensor) for tensor in _raw_nd_tensors}
         tensors = tuple(
-            _describe_tensor(arg, info, index, npu)
+            _describe_tensor(
+                arg,
+                info,
+                index,
+                npu,
+                self._platform,
+                raw_nd=id(arg) in raw_ids,
+            )
             for index, (arg, info) in enumerate(zip(bound, self._params, strict=True))
             if info.shape is not None
         )
@@ -287,3 +360,43 @@ class CallSignature:
         return CallFrame(
             tensors, tuple(scalars), device, stream, tuple(bound[i] for i in self._return_aliases)
         )
+
+
+def describe_kernel_call(
+    params: Sequence[ParamInfo],
+    return_aliases: tuple[int, ...],
+    args: Sequence[Any],
+    *,
+    platform: str,
+    device_index: int,
+    distributed_indices: Sequence[int] = (),
+    append_contexts: bool = False,
+) -> CallFrame:
+    """Bind window views to logical parameters, with the generated ABI suffix after lowering."""
+    signature = CallSignature(params, return_aliases=return_aliases, platform=platform)
+    # A window view can also be an argument of an ordinary local kernel. Its
+    # storage still needs the same raw ND handling and mapping lifetime.
+    indices = dict.fromkeys(distributed_indices)
+    indices.update(
+        (index, None)
+        for index, value in enumerate(args[: len(params)])
+        if isinstance(value, torch.Tensor) and "_pypto_shmem_window" in value.__dict__
+    )
+    if not indices:
+        return signature.describe_call(args)
+
+    from pypto.runtime.shmem_gloo import require_shmem_window  # noqa: PLC0415
+
+    logical_count = len(params) - (len(distributed_indices) if append_contexts else 0)
+    if len(args) != logical_count:
+        raise TypeError(f"Expected {logical_count} kernel arguments, got {len(args)}")
+    windows = {
+        index: require_shmem_window(args[index], params[index].name, device_index) for index in indices
+    }
+    lowered_args = (
+        (*args, *(windows[index].device_ctx_ptr for index in distributed_indices))
+        if append_contexts
+        else args
+    )
+    frame = signature.describe_call(lowered_args, _raw_nd_tensors=tuple(args[index] for index in windows))
+    return replace(frame, owners=tuple({id(window): window for window in windows.values()}.values()))

@@ -13,9 +13,9 @@ import pypto
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
-from pypto import DataType, ir, passes
+from pypto import DataType, codegen, ir, passes
 from pypto.ir.printer import python_print
-from pypto.language.parser.diagnostics.exceptions import ParserSyntaxError
+from pypto.language.diagnostics import ParserSyntaxError
 from pypto.language.parser.text_parser import parse as text_parse
 
 
@@ -49,6 +49,71 @@ class TestOutlineIncoreScopes:
             and isinstance(stmt.value, ir.TupleGetItemExpr)
             and stmt.value.tuple is tuple_var
         ]
+
+    def test_dynamic_return_types_use_caller_shape_vars(self):
+        """Outlined tuple results must use the caller's shape identities."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                n: pl.Scalar[pl.INDEX],
+                source: pl.Tensor[[64, 8], pl.FP32],
+                output: pl.Out[pl.Tensor[[64, 8], pl.FP32]],
+            ) -> pl.Tensor[[64, 8], pl.FP32]:
+                view = pl.tensor.slice(source, [n, 8], [0, 0])
+                with pl.at(level=pl.Level.CORE_GROUP, name_hint="kernel"):
+                    if n > 0:
+                        first = pl.add(view, view)
+                        second = pl.mul(view, view)
+                    else:
+                        first = view
+                        second = view
+                with pl.at(level=pl.Level.CORE_GROUP, name_hint="async_kernel", allow_early_resolve=True):
+                    if n > 0:
+                        third = pl.add(first, second)
+                        fourth = pl.mul(first, second)
+                    else:
+                        third = first
+                        fourth = second
+                assembled = pl.tensor.assemble(output, third, [0, 0])
+                result = pl.tensor.assemble(assembled, fourth, [0, 0])
+                return result
+
+        before = passes.convert_to_ssa()(Before)
+        after = passes.outline_incore_scopes()(before)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SSAForm)
+        props.insert(passes.IRProperty.UseAfterDef)
+        props.insert(passes.IRProperty.AssignTypeSymmetry)
+        assert not passes.PropertyVerifierRegistry.verify(props, before)
+        diagnostics = passes.PropertyVerifierRegistry.verify(props, after)
+        assert not diagnostics, [d.message for d in diagnostics]
+
+        caller = after.get_function("main")
+        assert caller is not None
+        launches = []
+
+        class CollectLaunches(ir.IRVisitor):
+            def visit_call(self, op):
+                if isinstance(op.op, ir.GlobalVar):
+                    launches.append(op)
+                super().visit_call(op)
+
+            def visit_submit(self, op):
+                launches.append(op)
+                super().visit_submit(op)
+
+        CollectLaunches().visit_function(caller)
+        assert len(launches) == 2
+        for launch, use_submit in zip(launches, [False, True], strict=True):
+            assert isinstance(launch, ir.Submit if use_submit else ir.Call)
+            assert isinstance(launch.type, ir.TupleType)
+            assert len(launch.type.types) == (3 if use_submit else 2)
+            for result_type in launch.type.types[:2]:
+                assert isinstance(result_type, ir.TensorType)
+                ir.assert_structural_equal(result_type.shape[0], caller.params[0])
 
     def test_outline_simple_incore_scope(self):
         """Test outlining a simple InCore scope."""
@@ -772,6 +837,115 @@ class TestOutlineIncoreScopes:
         ]
         assert not errors, f"SSAForm violated: {[d.message for d in errors]}"
 
+    def test_store_to_existing_iter_arg_returns_updated_value(self):
+        """The parallel producer in #3115 stores into an existing Tensor carry.
+
+        IterArg is a Var subclass with a distinct IR kind. Missing that kind
+        drops the kernel's return and leaves the caller using its stale input.
+        """
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                for i, (acc,) in pl.parallel(4, init_values=(out,)):
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        value = pl.load(a, [0, 0], [16, 16])
+                        pl.store(value, [0, 0], acc)
+                    result = pl.yield_(acc)
+                return result
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self, a: pl.Tensor[[16, 16], pl.FP32], acc: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                value = pl.load(a, [0, 0], [16, 16])
+                updated = pl.store(value, [0, 0], acc)
+                # The outlined ABI returns the output parameter by identity;
+                # the caller below must still bind and use the returned handle.
+                return acc
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                for i, (acc,) in pl.parallel(4, init_values=(out,)):
+                    updated = self.main_incore_0(a, acc)
+                    result = pl.yield_(updated)
+                return result
+
+        After = passes.outline_incore_scopes()(Before)
+        ir.assert_structural_equal(After, Expected)
+
+    @pytest.mark.parametrize("mode", ["AUTO", "MANUAL"])
+    def test_conditional_store_extends_existing_scoped_yield(self, mode):
+        """An outlined store adds a carry alongside the branch's existing result.
+
+        Appending a separate yield outside the runtime scope used to lose the
+        existing slot and fail the IfStmt arity check (one value, expected two).
+        Keep both values in the original named scope, including the no-store
+        branch whose extra slot must forward the incoming carry unchanged.
+        """
+        Before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(auto_scope=False)
+    def main(
+        self,
+        flag: pl.Scalar[pl.BOOL],
+        a: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        for i, (acc,) in pl.parallel(4, init_values=(out,)):
+            if flag:
+                with pl.scope(mode=pl.ScopeMode.{mode}, name_hint="then"):
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        value = pl.load(a, [0, 0], [16, 16])
+                        pl.store(value, [0, 0], acc)
+                    chosen = pl.yield_(a)
+            else:
+                with pl.scope(mode=pl.ScopeMode.{mode}, name_hint="else"):
+                    chosen = pl.yield_(a)
+            result = pl.yield_(acc)
+        return result
+""")
+        Expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_0(
+        self, a: pl.Tensor[[16, 16], pl.FP32], acc: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        value = pl.load(a, [0, 0], [16, 16])
+        updated = pl.store(value, [0, 0], acc)
+        return acc
+
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(
+        self,
+        flag: pl.Scalar[pl.BOOL],
+        a: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+    ) -> pl.Tensor[[16, 16], pl.FP32]:
+        for i, (acc,) in pl.parallel(4, init_values=(out,)):
+            if flag:
+                with pl.scope(mode=pl.ScopeMode.{mode}, name_hint="then"):
+                    updated = self.main_incore_0(a, acc)
+                    chosen, merged = pl.yield_(a, updated)
+            else:
+                with pl.scope(mode=pl.ScopeMode.{mode}, name_hint="else"):
+                    chosen, merged = pl.yield_(a, acc)
+            result = pl.yield_(merged)
+        return result
+""")
+        After = passes.outline_incore_scopes()(Before)
+        ir.assert_structural_equal(After, Expected)
+        ir.assert_structural_equal(After, pl.parse(str(After)))
+
     def test_outline_scope_with_loop_carried_init_values(self):
         """Test outlining scope where inner loop references outer loop-carried variable via init_values.
 
@@ -803,7 +977,7 @@ class TestOutlineIncoreScopes:
                 for j, (inner,) in pl.range(2, init_values=(acc,)):
                     updated: pl.Tensor[[64], pl.FP32] = pl.add(inner, y)
                     inner_rv = pl.yield_(updated)
-                return acc
+                return inner_rv
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -818,6 +992,16 @@ class TestOutlineIncoreScopes:
         Expected = passes.convert_to_ssa()(Expected)
         After = passes.outline_incore_scopes()(Before)
         ir.assert_structural_equal(After, Expected)
+
+        import torch  # noqa: PLC0415
+        from pypto.debug import torch_codegen  # noqa: PLC0415
+
+        x = torch.full((64,), 1.0)
+        y = torch.full((64,), 2.0)
+        for program in (Before, After):
+            namespace = {}
+            exec(torch_codegen(program), namespace)  # noqa: S102
+            torch.testing.assert_close(namespace["main"](x, y), x + 6 * y)
 
     def test_outline_scope_does_not_capture_outer_init_value(self):
         """Outer loop's init value must NOT become a parameter of the outlined incore function.
@@ -1243,7 +1427,7 @@ class TestOutlineIncoreScopes:
 
         The outliner's direction does not stay local: ``ConvertTensorToTileOps``
         propagates a callee ``InOut`` onto the caller's parameter
-        (convert_tensor_to_tile_ops_pass.cpp:2677-2678). So a false ``InOut`` on
+        (convert_tensor_to_tile_ops_pass.cpp, Phase 3). So a false ``InOut`` on
         the outlined InCore kernel rewrites the *chip-level* formal from ``Out``
         to ``InOut`` — and that formal is exactly what
         ``DistributedCodegen::EmitCallToWorker`` reads to tag each per-rank chip
@@ -3826,6 +4010,319 @@ class TestOutlineScopeInControlFlow:
         assert len(inner.iter_args) == 1
         assert len(inner.return_vars) == 1
 
+    def test_outlined_store_seed_and_branch_use_same_loop_carry(self):
+        """When outlining changes the loop seed, calls and branch yields must use the new binder."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                y: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                state = pl.create_tensor([8, 32], pl.FP32)
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    seed = pl.load(x, [0, 0], [8, 32])
+                    pl.store(seed, [0, 0], state)
+                for i in pl.range(2):
+                    if i == 0:
+                        with pl.at(level=pl.Level.CORE_GROUP):
+                            old = pl.load(state, [0, 0], [8, 32])
+                            state = pl.store(pl.add(old, 1.0), [0, 0], state)
+                    else:
+                        with pl.at(level=pl.Level.CORE_GROUP):
+                            other = pl.load(state, [0, 0], [8, 32])
+                            state = pl.store(pl.mul(other, 2.0), [0, 0], state)
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    result = pl.load(state, [0, 0], [8, 32])
+                    pl.store(result, [0, 0], y)
+                return y
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                state: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                seed = pl.load(x, [0, 0], [8, 32])
+                _stored = pl.store(seed, [0, 0], state)
+                return state
+
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_1(
+                self, carry: pl.InOut[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                old = pl.load(carry, [0, 0], [8, 32])
+                updated = pl.store(pl.add(old, 1.0), [0, 0], carry)
+                _stored = updated
+                return carry
+
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_2(
+                self, carry: pl.InOut[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                old = pl.load(carry, [0, 0], [8, 32])
+                updated = pl.store(pl.mul(old, 2.0), [0, 0], carry)
+                _stored = updated
+                return carry
+
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_3(
+                self,
+                state: pl.Tensor[[8, 32], pl.FP32],
+                y: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                result = pl.load(state, [0, 0], [8, 32])
+                _stored = pl.store(result, [0, 0], y)
+                return y
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                y: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                state = pl.create_tensor([8, 32], pl.FP32)
+                seed = self.main_incore_0(x, state)
+                for i, (carry,) in pl.range(2, init_values=(seed,)):
+                    # Both branches consume the loop binder and each yields its own store result.
+                    if i == 0:
+                        incremented = self.main_incore_1(carry)
+                        merged, _store_carry = pl.yield_(incremented, incremented)
+                    else:
+                        doubled = self.main_incore_2(carry)
+                        merged, _store_carry = pl.yield_(doubled, doubled)
+                    state_after = pl.yield_(merged)
+                result = self.main_incore_3(state_after, y)
+                return result
+
+        After = self._outline(Before)
+        ir.assert_structural_equal(After, Expected)
+        assert not self._structural_errors(After)
+
+    def test_dynamic_shape_capture_keeps_its_caller_binding(self):
+        """Renaming a tensor used in a shape must preserve existing capture identities."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                state = pl.create_tensor([8, 32], pl.FP32)
+                view = pl.tensor.slice(x, [pl.tensor.dim(state, 0), 32], [0, 0])
+                with pl.at(level=pl.Level.CORE_GROUP) as _seed_tid:
+                    seed = pl.load(x, [0, 0], [8, 32])
+                    pl.store(seed, [0, 0], state)
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    value = pl.load(view, [0, 0], [8, 32])
+                    updated = pl.load(state, [0, 0], [8, 32])
+                    result = pl.store(pl.add(value, updated), [0, 0], out)
+                return result
+
+        # Text parsing lets the signature refer to an earlier tensor parameter.
+        Expected = text_parse("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_0(
+        self,
+        x: pl.Tensor[[8, 32], pl.FP32],
+        state: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        seed = pl.load(x, [0, 0], [8, 32])
+        _stored = pl.store(seed, [0, 0], state)
+        return state
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_1(
+        self,
+        state: pl.Tensor[[8, 32], pl.FP32],
+        view: pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        value = pl.load(view, [0, 0], [8, 32])
+        updated = pl.load(state, [0, 0], [8, 32])
+        result = pl.store(pl.add(value, updated), [0, 0], out)
+        _stored = result
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        x: pl.Tensor[[8, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        state = pl.create_tensor([8, 32], pl.FP32)
+        view = pl.tensor.slice(x, [pl.tensor.dim(state, 0), 32], [0, 0])
+        seed_result = pl.submit(self.main_incore_0, x, state)
+        updated_state = seed_result[0]
+        _seed_tid = seed_result[1]
+        # The view keeps its definition, while the second call sees the updated state.
+        result = self.main_incore_1(updated_state, view, out)
+        return result
+""")
+
+        After = self._outline(Before)
+        ir.assert_structural_equal(After, Expected)
+        assert not self._structural_errors(After)
+
+    def test_synthesized_carry_keeps_the_seed_shape(self):
+        """A loop carry uses the shape of the view actually passed to the loop."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                state = pl.create_tensor([8, 32], pl.FP32)
+                with pl.at(level=pl.Level.CORE_GROUP) as _tid:
+                    pl.store(pl.load(x, [0, 0], [8, 32]), [0, 0], state)
+                view = pl.tensor.slice(out, [pl.tensor.dim(state, 0), 32], [0, 0])
+                for _ in pl.range(2):
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(x, [0, 0], [8, 32]), [0, 0], view)
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    pl.store(pl.load(view, [0, 0], [8, 32]), [0, 0], out)
+                return out
+
+        Expected = text_parse("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_0(
+        self, x: pl.Tensor[[8, 32], pl.FP32], state: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        stored = pl.store(pl.load(x, [0, 0], [8, 32]), [0, 0], state)
+        return state
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_1(
+        self,
+        x: pl.Tensor[[8, 32], pl.FP32],
+        state: pl.Tensor[[8, 32], pl.FP32],
+        view: pl.Out[pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32]],
+    ) -> pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32]:
+        stored = pl.store(pl.load(x, [0, 0], [8, 32]), [0, 0], view)
+        return view
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_2(
+        self,
+        state: pl.Tensor[[8, 32], pl.FP32],
+        view: pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        stored = pl.store(pl.load(view, [0, 0], [8, 32]), [0, 0], out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[8, 32], pl.FP32], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        state = pl.create_tensor([8, 32], pl.FP32)
+        submitted = pl.submit(self.main_incore_0, x, state)
+        updated_state = submitted[0]
+        tid = submitted[1]
+        view = pl.tensor.slice(out, [pl.tensor.dim(updated_state, 0), 32], [0, 0])
+        for _, (carry,) in pl.range(2, init_values=(view,)):
+            stored = pl._dump.call(
+                self.main_incore_1,
+                [x, updated_state, carry],
+                pl.Tensor[[pl.tensor.dim(updated_state, 0), 32], pl.FP32],
+            )
+            merged = pl.yield_(stored)
+        result = self.main_incore_2(updated_state, merged, out)
+        return result
+""")
+
+        before_ssa = passes.convert_to_ssa()(Before)
+        # Text reparse of a plain call cannot recover the caller identity in
+        # tensor.dim inside its result type. Check the recorded structure instead.
+        verifier = passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)
+        with passes.PassContext([verifier]):
+            After = passes.outline_incore_scopes()(before_ssa)
+
+        ir.assert_structural_equal(After, Expected)
+        ir.assert_structural_equal(After, ir.deserialize(ir.serialize(After)), enable_auto_mapping=True)
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.TypeChecked)
+        assert not passes.PropertyVerifierRegistry.verify(props, After)
+
+    def test_if_result_shape_uses_the_visited_loop_binding(self):
+        """An existing if result refers to the loop binder used by its branches."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                state = pl.create_tensor([8, 32], pl.FP32)
+                with pl.at(level=pl.Level.CORE_GROUP) as _tid:
+                    pl.store(pl.load(x, [0, 0], [8, 32]), [0, 0], state)
+                for i, (carry,) in pl.range(2, init_values=(state,)):
+                    if i == 0:
+                        left = pl.tensor.slice(x, [pl.tensor.dim(carry, 0), 32], [0, 0])
+                        view = pl.yield_(left)
+                    else:
+                        right = pl.tensor.slice(x, [pl.tensor.dim(carry, 0), 32], [0, 0])
+                        view = pl.yield_(right)
+                    with pl.at(level=pl.Level.CORE_GROUP):
+                        pl.store(pl.load(view, [0, 0], [8, 32]), [0, 0], out)
+                    state_after = pl.yield_(carry)
+                return out
+
+        Expected = text_parse("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_0(
+        self, x: pl.Tensor[[8, 32], pl.FP32], state: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        stored = pl.store(pl.load(x, [0, 0], [8, 32]), [0, 0], state)
+        return state
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_1(
+        self,
+        state: pl.Tensor[[8, 32], pl.FP32],
+        view: pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        stored = pl.store(pl.load(view, [0, 0], [8, 32]), [0, 0], out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[8, 32], pl.FP32], out: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        state = pl.create_tensor([8, 32], pl.FP32)
+        submitted = pl.submit(self.main_incore_0, x, state)
+        updated_state = submitted[0]
+        tid = submitted[1]
+        for i, (carry, output) in pl.range(2, init_values=(updated_state, out)):
+            if i == 0:
+                left = pl.tensor.slice(x, [pl.tensor.dim(carry, 0), 32], [0, 0])
+                view = pl.yield_(left)
+            else:
+                right = pl.tensor.slice(x, [pl.tensor.dim(carry, 0), 32], [0, 0])
+                view = pl.yield_(right)
+            stored = self.main_incore_1(carry, view, output)
+            state_after, result = pl.yield_(carry, stored)
+        return result
+""")
+
+        After = self._outline(Before)
+        ir.assert_structural_equal(After, Expected)
+        assert not self._structural_errors(After)
+
     def test_loop_writer_read_after_the_loop_is_threaded_as_a_carry(self):
         """The canonical shape: written by an in-loop scope, read by a later one."""
 
@@ -4258,6 +4755,212 @@ class TestOutlineScalarOutputHoist:
 
         After = self._outline(Before)
         assert self._scalar_returns(self._func(After, "scaled")) == 0, python_print(After)
+
+
+@pytest.mark.parametrize("scope_suffix", ["", " as tid"])
+def test_compound_shape_capture_preserves_caller_and_callee_symbols(scope_suffix):
+    """Type-only B/T captures must be fresh in the callee and actuals in Call/Submit types."""
+    before = text_parse(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, b: pl.Scalar[pl.INDEX], t: pl.Scalar[pl.INDEX]):
+        work = pl.create_tensor([(b + 15) // 16 * 16 + t * 4, 16], dtype=pl.FP32)
+        with pl.at(level=pl.Level.CORE_GROUP){scope_suffix}:
+            value = pl.tile.full([1, 16], dtype=pl.FP32, value=0.0)
+            work = pl.store(value, [0, 0], work)
+        return work
+""")
+    assert isinstance(before, ir.Program)
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    kernel = after.get_function("main_incore_0")
+    main = after.get_function("main")
+    assert kernel is not None and main is not None
+    assert [p.name_hint.split("__ssa")[0] for p in kernel.params[:2]] == ["b", "t"]
+    assert all(isinstance(p.type, ir.ScalarType) for p in kernel.params[:2])
+    assert len(kernel.params) == 3
+
+    def symbols(ty):
+        return {v.unique_id for v in codegen.collect_vars_from_shape_expr(ty.shape[0])}
+
+    callee_symbols = {p.unique_id for p in kernel.params[:2]}
+    caller_symbols = {p.unique_id for p in main.params}
+    assert callee_symbols.isdisjoint(caller_symbols)
+    assert symbols(kernel.params[2].type) == callee_symbols
+    assert symbols(kernel.return_types[0]) == callee_symbols
+    calls = [
+        stmt.value
+        for stmt in ir.flatten_to_stmts(main.body)
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, (ir.Call, ir.Submit))
+        and stmt.value.op.name == kernel.name
+    ]
+    assert len(calls) == 1
+    call = calls[0]
+    assert isinstance(call, ir.Submit) == bool(scope_suffix)
+    assert {a.unique_id for a in call.args[:2] if isinstance(a, ir.Var)} == caller_symbols
+    result_type = call.type.types[0] if isinstance(call.type, ir.TupleType) else call.type
+    assert symbols(result_type) == caller_symbols
+    printed = python_print(after, format=False)
+    assert "__FREE_VAR" not in printed
+    ir.assert_structural_equal(after, text_parse(printed))
+
+
+@pytest.mark.parametrize("loop_binding", [False, True])
+def test_compound_shape_capture_accepts_body_value_definitions(loop_binding):
+    """Local scalars and loop indices are real values even if only used in a type."""
+    binding = "for rows in pl.range(5, 10):" if loop_binding else "rows = size + 1"
+    indent = "    " if loop_binding else ""
+    statements = [
+        "work = pl.create_tensor([rows // 5, 16], dtype=pl.FP32)",
+        "with pl.at(level=pl.Level.CORE_GROUP):",
+        "    value = pl.tile.full([1, 16], dtype=pl.FP32, value=0.0)",
+        "    work = pl.store(value, [0, 0], work)",
+    ]
+    body = "\n".join("        " + indent + line for line in statements)
+    before = text_parse(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, size: pl.Scalar[pl.INDEX]):
+        {binding}
+{body}
+""")
+    assert isinstance(before, ir.Program)
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    kernel = after.get_function("main_incore_0")
+    assert kernel is not None
+    assert isinstance(kernel.params[0].type, ir.ScalarType)
+    assert kernel.params[0].name_hint.startswith("rows")
+
+
+@pytest.mark.parametrize("source_type", ["pl.Tensor", "pld.DistributedTensor"])
+@pytest.mark.parametrize("scope_suffix", ["", " as tid"])
+def test_distributed_shape_capture_registers_unused_parameter_symbol(source_type, scope_suffix):
+    """The bare source need not be used when a distributed shape captures its symbol."""
+    before = text_parse(f"""import pypto.language as pl
+import pypto.language.distributed as pld
+B = pl.dynamic("B")
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        source: {source_type}[[B, 16], pl.INT32],
+        signal: pld.DistributedTensor[[B // 5, 16], pl.INT32],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="waiter"){scope_suffix}:
+            pld.system.wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Eq)
+""")
+    assert isinstance(before, ir.Program)
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    kernel = after.get_function("waiter")
+    main = after.get_function("main")
+    assert kernel is not None and main is not None
+    assert len(kernel.params) == 2
+    assert isinstance(kernel.params[0].type, ir.ScalarType)
+    assert isinstance(kernel.params[1].type, ir.DistributedTensorType)
+    assert {v.unique_id for v in codegen.collect_vars_from_shape_expr(kernel.params[1].type.shape[0])} == {
+        kernel.params[0].unique_id
+    }
+    calls = [
+        expr
+        for stmt in ir.flatten_to_stmts(main.body)
+        if isinstance(stmt, (ir.AssignStmt, ir.EvalStmt))
+        for expr in [stmt.value if isinstance(stmt, ir.AssignStmt) else stmt.expr]
+        if isinstance(expr, (ir.Call, ir.Submit)) and expr.op.name == kernel.name
+    ]
+    assert len(calls) == 1
+    assert isinstance(calls[0], ir.Submit) == bool(scope_suffix)
+    source_tensor_type = main.params[0].type
+    assert isinstance(source_tensor_type, (ir.TensorType, ir.DistributedTensorType))
+    assert calls[0].args[0].same_as(source_tensor_type.shape[0])
+
+
+def test_terminal_scope_exports_only_store_targets():
+    """A value-less entry's final scope exports only what it stores.
+
+    The final scope has no external value uses. Its caller-owned ``Out``
+    parameter is still exported by store-output handling; loaded tiles are
+    internal temporaries and must not become declared kernel returns.
+    """
+
+    @pl.program
+    class Valueless:
+        @pl.function
+        def main(
+            self,
+            a: pl.Tensor[[128, 128], pl.FP32],
+            b: pl.Tensor[[128, 128], pl.FP32],
+            out: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
+        ):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                left = pl.load(a, [0, 0], [128, 128])
+                right = pl.load(b, [0, 0], [128, 128])
+                pl.store(pl.add(left, right), [0, 0], out)
+
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Valueless))
+    outlined = next(fn for fn in after.functions.values() if fn.func_type == ir.FunctionType.InCore)
+    # Only the store target escapes: one tensor-typed return, no dead loads.
+    assert len(outlined.return_types) == 1, [str(t) for t in outlined.return_types]
+    assert isinstance(outlined.return_types[0], ir.TensorType)
+
+
+def test_terminal_scope_keeps_external_store_after_rebinding():
+    """Rebinding a store's result does not hide the external destination.
+
+    ``work = pl.store(value, [0, 0], work)`` has no outer use of its result,
+    but the scope still writes the buffer captured from the caller. Export
+    that destination once, without exporting the loaded Tile.
+    """
+
+    @pl.program
+    class AliasExport:
+        @pl.function
+        def main(self, a: pl.Tensor[[128, 128], pl.FP32]):
+            work: pl.Tensor[[128, 128], pl.FP32] = pl.create_tensor([128, 128], dtype=pl.FP32)
+            with pl.at(level=pl.Level.CORE_GROUP):
+                value = pl.load(a, [0, 0], [128, 128])
+                work = pl.store(value, [0, 0], work)
+
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(AliasExport))
+    outlined = next(fn for fn in after.functions.values() if fn.func_type == ir.FunctionType.InCore)
+    # One tensor-typed return for the captured store target, even though the
+    # post-store alias has no external value uses.
+    assert len(outlined.return_types) == 1, [str(t) for t in outlined.return_types]
+    assert isinstance(outlined.return_types[0], ir.TensorType)
+
+
+def test_terminal_scope_does_not_export_workspace_writer_results():
+    """Workspace writes do not make an unused result an output.
+
+    ``tile.gather`` writes a temporary workspace and returns a fresh Tile.
+    Neither the workspace write nor the result escapes this scope; only the
+    captured store destination is an output.
+    """
+
+    @pl.program
+    class WorkspaceWriter:
+        @pl.function
+        def main(
+            self,
+            a: pl.Tensor[[1, 128], pl.FP16],
+            src: pl.Tile[[1, 128], pl.FP16, pl.Mem.Vec],
+            idx: pl.Tile[[1, 16], pl.INT32, pl.Mem.Vec],
+            tmp: pl.Tile[[1, 16], pl.INT32, pl.Mem.Vec],
+            out: pl.Out[pl.Tensor[[1, 16], pl.FP16]],
+        ):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                # Used by the store inside this scope, but not outside it.
+                # A workspace write is not an external use of the result.
+                gathered = pl.tile.gather(src, idx, tmp)
+                value = pl.load(a, [0, 0], [1, 16])
+                pl.store(pl.add(value, gathered), [0, 0], out)
+
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(WorkspaceWriter))
+    outlined = next(fn for fn in after.functions.values() if fn.func_type == ir.FunctionType.InCore)
+    assert len(outlined.return_types) == 1, [str(t) for t in outlined.return_types]
+    assert isinstance(outlined.return_types[0], ir.TensorType)
 
 
 if __name__ == "__main__":

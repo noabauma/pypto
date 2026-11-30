@@ -25,6 +25,7 @@
  * detector.
  */
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -142,25 +143,48 @@ class GraphReferenceChecker : public IRVisitor {
   void VisitExpr_(const CallPtr& op) override {
     IRVisitor::VisitExpr_(op);
     auto callee = LookupGraph(op->op_);
-    if (!callee) return;
+    if (!callee) {
+      if (op->HasAttr(kAttrCalendarHash)) {
+        diagnostics_.emplace_back(
+            DiagnosticSeverity::Error, "GraphBoundaryLegalized", 0,
+            "Call to non-Graph target '" + (op->op_ ? op->op_->name_ : "<null>") + "' in '" + caller_->name_ +
+                "' carries calendar_hash; calendar_hash is only valid on FunctionType.Graph calls/submits.",
+            op->span_);
+      }
+      return;
+    }
     CheckCaller(callee, op->span_);
     CheckLaunchArity(callee, op->args_.size(), op->span_);
+    CheckDirections(callee, op->GetArgDirections(), op->span_);
+    CheckCalendarHash(callee, op);
   }
 
   void VisitExpr_(const SubmitPtr& op) override {
     IRVisitor::VisitExpr_(op);
     auto callee = LookupGraph(op->op_);
-    if (!callee) return;
+    if (!callee) {
+      if (op->HasAttr(kAttrCalendarHash)) {
+        diagnostics_.emplace_back(
+            DiagnosticSeverity::Error, "GraphBoundaryLegalized", 0,
+            "Submit to non-Graph target '" + (op->op_ ? op->op_->name_ : "<null>") + "' in '" +
+                caller_->name_ +
+                "' carries calendar_hash; calendar_hash is only valid on FunctionType.Graph calls/submits.",
+            op->span_);
+      }
+      return;
+    }
     CheckCaller(callee, op->span_);
     CheckLaunchArity(callee, op->args_.size(), op->span_);
+    CheckDirections(callee, op->GetArgDirections(), op->span_);
+    CheckCalendarHash(callee, op);
 
-    if (!op->deps_.empty()) {
+    // Graph replay expands a recorded sub-DAG, not one SPMD kernel launch.
+    if (op->core_num_.has_value() || op->sync_start_) {
       Report(callee, op->span_,
-             "is submitted with explicit dependencies. An explicit dependency edge makes the launch "
-             "uncacheable, so the region would silently run as ordinary tasks with no graph replay. "
-             "Order the graph against its producers through its boundary tensors instead.");
+             "is submitted with an SPMD launch specification. Graph dispatch does not support "
+             "core_num or sync_start; specify them on recorded kernels instead.");
     }
-    if (op->predicate_ != nullptr) {
+    if (op->HasPredicate()) {
       Report(callee, op->span_,
              "is submitted with a dispatch predicate. The runtime neither honours nor rejects a "
              "predicate on a graph launch — it silently zeroes it — so the region would run "
@@ -169,6 +193,14 @@ class GraphReferenceChecker : public IRVisitor {
   }
 
  private:
+  template <typename CallT>
+  void CheckCalendarHash(const FunctionPtr& callee, const std::shared_ptr<const CallT>& op) const {
+    if (!op->HasAttr(kAttrCalendarHash)) return;
+    auto expr = op->template GetAttr<ExprPtr>(kAttrCalendarHash, nullptr);
+    if (!IsValidCalendarHashExpr(expr)) {
+      Report(callee, op->span_, "has invalid calendar_hash; expected an integer scalar expression.");
+    }
+  }
   [[nodiscard]] FunctionPtr LookupGraph(const OpPtr& callee_op) const {
     auto gvar = As<GlobalVar>(callee_op);
     if (!gvar || !program_) return nullptr;
@@ -190,6 +222,17 @@ class GraphReferenceChecker : public IRVisitor {
                std::to_string(callee->params_.size()) +
                " parameters. A graph boundary has no runtime-allocated tail, so every parameter "
                "must be supplied at the call.");
+  }
+
+  void CheckDirections(const FunctionPtr& callee, const std::vector<ArgDirection>& directions,
+                       const Span& span) const {
+    for (const auto direction : directions) {
+      if (direction == ArgDirection::Output) {
+        Report(callee, span,
+               "is launched with a runtime-allocated Output argument. Supply an existing tensor "
+               "at every Graph boundary slot.");
+      }
+    }
   }
 
   void CheckCaller(const FunctionPtr& callee, const Span& span) const {
@@ -228,6 +271,8 @@ void VerifySignature(const FunctionPtr& func, std::vector<Diagnostic>& diagnosti
                              "Graph function '" + func->name_ + "' " + message, span);
   };
 
+  // Materialized communication contexts use uint64_t scalar slots. Preserve
+  // their argument origin so replay refreshes the device context pointer.
   size_t tensor_params = 0;
   size_t scalar_params = 0;
   // `param_directions_` may be shorter than `params_` at some points in the
@@ -236,7 +281,7 @@ void VerifySignature(const FunctionPtr& func, std::vector<Diagnostic>& diagnosti
   for (size_t i = 0; i < func->params_.size(); ++i) {
     const auto& param = func->params_[i];
     const auto dir = i < func->param_directions_.size() ? func->param_directions_[i] : ParamDirection::In;
-    if (As<ScalarType>(param->GetType()) != nullptr) {
+    if (As<ScalarType>(param->GetType()) || As<CommCtxType>(param->GetType())) {
       if (dir != ParamDirection::In) {
         report("declares scalar parameter '" + param->name_hint_ +
                    "' as an output. A boundary scalar is passed by value and replayed from the call "
@@ -259,12 +304,8 @@ void VerifySignature(const FunctionPtr& func, std::vector<Diagnostic>& diagnosti
       continue;
     }
     ++tensor_params;
-    if (dir == ParamDirection::Out) {
-      report("declares tensor parameter '" + param->name_hint_ +
-                 "' as Out, meaning the runtime allocates it. A recorded graph's boundary tensors "
-                 "must already exist so replay can patch their addresses.",
-             param->span_);
-    }
+    // Out is a write-only signature, not an allocation request. The caller
+    // must supply existing storage; launch checks reject runtime Output.
   }
 
   if (tensor_params == 0) {
@@ -309,10 +350,15 @@ void VerifySignature(const FunctionPtr& func, std::vector<Diagnostic>& diagnosti
 /// disagreed with the pass would reject IR the pass just produced.
 class GraphBodyChecker : public IRVisitor {
  public:
-  GraphBodyChecker(ProgramPtr program, FunctionPtr func, std::vector<Diagnostic>& diagnostics)
-      : program_(std::move(program)), func_(std::move(func)), diagnostics_(diagnostics), invariant_(func_) {
+  GraphBodyChecker(ProgramPtr program, FunctionPtr func, std::vector<Diagnostic>& diagnostics,
+                   const std::unordered_set<const Var*>& fixed_scalars)
+      : program_(std::move(program)),
+        func_(std::move(func)),
+        diagnostics_(diagnostics),
+        invariant_(func_),
+        topology_invariant_(func_, fixed_scalars) {
     for (const auto& param : func_->params_) {
-      if (As<ScalarType>(param->GetType()) != nullptr) {
+      if (As<ScalarType>(param->GetType()) || As<CommCtxType>(param->GetType())) {
         scalar_params_.insert(param.get());
       } else {
         tensor_params_.insert(param.get());
@@ -320,18 +366,22 @@ class GraphBodyChecker : public IRVisitor {
       }
     }
     invariant_.Collect(func_->body_);
+    topology_invariant_.SeedBoundaryDimensionSymbols(func_);
+    topology_invariant_.Collect(func_->body_);
   }
 
-  [[nodiscard]] size_t count() const { return count_; }
+  [[nodiscard]] size_t min_count() const { return counts_.first; }
+  [[nodiscard]] size_t count() const { return counts_.second; }
 
  protected:
   void VisitExpr_(const CallPtr& op) override {
     IRVisitor::VisitExpr_(op);
     CheckAllocation(op);
-    CheckLaunchSpec(alloc_batching::EffectiveCoreNum(op, Callee(op->op_)), op->span_);
+    auto callee = Callee(op->op_);
+    CheckLaunchSpec(alloc_batching::EffectiveCoreNum(op, callee), callee, op->span_);
     CheckBoundaryView(op);
     if (!IsTaskLaunch(op)) return;
-    count_ = SatAdd(count_, 1);
+    AddNodes(1, 1);
     CheckArity(op->op_, op->args_.size(), /*is_submit=*/false, op->span_);
     CheckScalarArgs(op->args_, op->span_);
   }
@@ -343,8 +393,8 @@ class GraphBodyChecker : public IRVisitor {
       auto callee = Callee(op->op_);
       if (callee) submit_core_num = callee->GetAttr<ExprPtr>(kAttrCoreNum, nullptr);
     }
-    CheckLaunchSpec(submit_core_num, op->span_);
-    count_ = SatAdd(count_, 1);
+    CheckLaunchSpec(submit_core_num, Callee(op->op_), op->span_);
+    AddNodes(1, 1);
     CheckArity(op->op_, op->args_.size(), /*is_submit=*/true, op->span_);
     CheckScalarArgs(op->args_, op->span_);
   }
@@ -369,13 +419,13 @@ class GraphBodyChecker : public IRVisitor {
       auto call = assign ? As<Call>(assign->value_) : nullptr;
       if (call && IsAllocation(call)) {
         batched_.insert(stmt.get());
-        const bool joins_batch =
-            !alloc_batching::IsInjectedGMPipeCreateVar(assign->var_) ||
-            alloc_batching::GMPipeCreateJoinsBatch(op->stmts_, i, assign->var_, program_, locally_defined);
+        const bool joins_batch = !alloc_batching::IsInjectedGMPipeCreateVar(assign->var_) ||
+                                 alloc_batching::GMPipeCreateJoinsBatch(op->stmts_, i, assign->var_, program_,
+                                                                        locally_defined, gm_pipe_consumers_);
         if (joins_batch) {
           ++batchable;
         } else {
-          count_ = SatAdd(count_, 1);
+          AddNodes(1, 1);
           locally_defined.insert(assign->var_.get());
         }
       } else if (assign && assign->var_) {
@@ -383,7 +433,8 @@ class GraphBodyChecker : public IRVisitor {
       }
       VisitStmt(stmt);
     }
-    count_ = SatAdd(count_, alloc_batching::BatchedAllocationNodes(batchable));
+    const size_t nodes = alloc_batching::BatchedAllocationNodes(batchable);
+    AddNodes(nodes, nodes);
   }
 
   /// An allocation outside any statement list — a loop body that is a single
@@ -399,7 +450,7 @@ class GraphBodyChecker : public IRVisitor {
   /// through.
   void TrackTensorAlias(const AssignStmtPtr& op) {
     auto var = AsVarLike(op->var_);
-    if (!var || As<ScalarType>(var->GetType()) != nullptr) return;
+    if (!var || As<ScalarType>(var->GetType()) || As<CommCtxType>(var->GetType())) return;
     auto aliased = AsVarLike(op->value_);
     if (aliased && tensor_root_.count(aliased.get()) != 0) {
       tensor_root_.insert(var.get());
@@ -446,34 +497,50 @@ class GraphBodyChecker : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
     TrackTensorAlias(op);
+    // Even a fixed parameter must be forwarded directly. A surviving value
+    // copy has no argument slot, and legalization is responsible for erasing it.
+    auto source = AsVarLike(op->value_);
+    if (source && scalar_params_.count(source.get()) != 0 &&
+        !graph_replay::IsTaskIdScalar(source->GetType())) {
+      Report("copies a boundary scalar to a local with no argument slot. Forward the parameter directly.",
+             op->span_);
+    }
     auto call = As<Call>(op->value_);
-    if (call && IsAllocation(call) && batched_.count(op.get()) == 0) count_ = SatAdd(count_, 1);
+    if (call && IsAllocation(call) && batched_.count(op.get()) == 0) AddNodes(1, 1);
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
-    const size_t per_iteration = CountSubtree([&] { IRVisitor::VisitStmt_(op); });
-    if (per_iteration == 0) return;
+    const auto [minimum, maximum] = CountSubtree([&] { IRVisitor::VisitStmt_(op); });
+    if (maximum == 0) return;
     auto trips = StaticTripCount(op);
     if (!trips.has_value()) {
       Report("launches tasks inside a loop whose trip count is not a compile-time constant.", op->span_);
       return;
     }
-    count_ = SatAdd(count_, SatMul(per_iteration, *trips));
+    AddNodes(SatMul(minimum, *trips), SatMul(maximum, *trips));
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
-    if (CountSubtree([&] { IRVisitor::VisitStmt_(op); }) != 0) {
+    if (CountSubtree([&] { IRVisitor::VisitStmt_(op); }).second != 0) {
       Report("launches tasks inside a while loop, whose iteration count is a runtime value.", op->span_);
     }
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
-    if (CountSubtree([&] { IRVisitor::VisitStmt_(op); }) != 0) {
+    VisitExpr(op->condition_);
+    const auto then_nodes = CountSubtree([&] { VisitStmt(op->then_body_); });
+    const auto else_nodes =
+        op->else_body_ ? CountSubtree([&] { VisitStmt(*op->else_body_); }) : std::pair<size_t, size_t>{};
+    const size_t maximum = std::max(then_nodes.second, else_nodes.second);
+    for (const auto& var : op->return_vars_) VisitExpr(var);
+    if (maximum != 0 && !topology_invariant_.IsInvariant(op->condition_)) {
       Report(
           "launches tasks inside a conditional, so the recorded topology depends on the branch "
           "the first call happened to take.",
           op->span_);
+      return;
     }
+    AddNodes(std::min(then_nodes.first, else_nodes.first), maximum);
   }
 
  private:
@@ -517,8 +584,13 @@ class GraphBodyChecker : public IRVisitor {
   /// Definition and refreshes only boundary tensors and scalar slots, so a
   /// `core_num` reading a boundary scalar replays the first call's block count
   /// and silently leaves the rest of the work unscheduled.
-  void CheckLaunchSpec(const ExprPtr& core_num, const Span& span) {
-    if (!core_num || IsLiteralScalarExpr(core_num)) return;
+  [[nodiscard]] bool IsResourceCountWidth(const ExprPtr& core_num, const FunctionPtr& callee) {
+    return topology_invariant_.IsResourceCount(core_num) ||
+           resource_counts_.Resolve(core_num, callee) != nullptr;
+  }
+
+  void CheckLaunchSpec(const ExprPtr& core_num, const FunctionPtr& callee, const Span& span) {
+    if (!core_num || IsLiteralScalarExpr(core_num) || IsResourceCountWidth(core_num, callee)) return;
     Report(
         "launches a task whose core_num is not a compile-time constant; recording freezes the launch "
         "spec into the node and replay restores it unchanged.",
@@ -608,7 +680,7 @@ class GraphBodyChecker : public IRVisitor {
 
   void CheckScalarArgs(const std::vector<ExprPtr>& args, const Span& span) {
     for (const auto& arg : args) {
-      if (!arg || As<ScalarType>(arg->GetType()) == nullptr) continue;
+      if (!arg || (!As<ScalarType>(arg->GetType()) && !As<CommCtxType>(arg->GetType()))) continue;
       // A TaskId is topology, not a boundary scalar — see graph_replay_invariant.h.
       if (graph_replay::IsTaskIdScalar(arg->GetType())) continue;
       if (IsLiteralScalarExpr(arg)) continue;
@@ -620,7 +692,7 @@ class GraphBodyChecker : public IRVisitor {
       if (var && scalar_params_.count(var.get()) != 0) continue;
       // No slot, but nothing to patch either: replay recomputes this value
       // identically, so the copy frozen into the recording is the right one.
-      if (invariant_.IsInvariant(arg)) continue;
+      if (topology_invariant_.IsInvariant(arg)) continue;
       Report(
           "passes a scalar to a task that has no argument slot and can differ between calls, so the "
           "runtime would freeze the first call's value into the recording.",
@@ -628,21 +700,26 @@ class GraphBodyChecker : public IRVisitor {
     }
   }
 
-  /// Run @p walk with a fresh accumulator and return what it counted.
+  void AddNodes(size_t minimum, size_t maximum) {
+    counts_.first = SatAdd(counts_.first, minimum);
+    counts_.second = SatAdd(counts_.second, maximum);
+  }
+
+  /// Run @p walk with a fresh accumulator and return its node bounds.
   template <typename F>
-  size_t CountSubtree(F&& walk) {
-    const size_t saved = count_;
-    count_ = 0;
+  std::pair<size_t, size_t> CountSubtree(F&& walk) {
+    const auto saved = std::exchange(counts_, {});
     walk();
-    const size_t subtree = count_;
-    count_ = saved;
-    return subtree;
+    return std::exchange(counts_, saved);
   }
 
   ProgramPtr program_;
+  alloc_batching::GMPipeConsumerIndex gm_pipe_consumers_;
   FunctionPtr func_;
   std::vector<Diagnostic>& diagnostics_;
   graph_replay::ReplayInvariantSet invariant_;
+  graph_replay::ReplayInvariantSet topology_invariant_;
+  graph_replay::ResourceCountResolver resource_counts_;
   std::unordered_set<const Var*> scalar_params_;
   std::unordered_set<const Var*> tensor_params_;
   /// Tensor vars that derive from a boundary parameter, directly or by alias.
@@ -650,7 +727,7 @@ class GraphBodyChecker : public IRVisitor {
   /// Tuple-valued call/submit results, so `TupleGetItemExpr` can resolve back
   /// to the callee argument each element writes through.
   std::unordered_map<const Var*, CallPtr> tuple_result_;
-  size_t count_ = 0;
+  std::pair<size_t, size_t> counts_{};
   std::unordered_set<const Stmt*> batched_;
 };
 
@@ -664,8 +741,9 @@ void VerifyReturns(const FunctionPtr& func, const ProgramPtr& program, std::vect
     diagnostics.emplace_back(
         DiagnosticSeverity::Error, "GraphBoundaryLegalized", 0,
         "Graph function '" + func->name_ +
-            "' returns a value it computed rather than one of its own parameters. A graph call's "
-            "result is a recording handle, valid only on a cache hit, so nothing can depend on it.",
+            "' returns a value it computed rather than one of its own parameters. The Graph body "
+            "is skipped on a cache hit, so its computed returns are unavailable. The outer completion id is "
+            "separate.",
         return_stmt->span_);
   }
 }
@@ -676,19 +754,23 @@ class GraphBoundaryLegalizedPropertyVerifierImpl : public PropertyVerifier {
 
   void Verify(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) override {
     if (!program) return;
+    const auto fixed_scalars = graph_replay::ReplayInvariantSet::IndexFixedScalarsFromCallSites(program);
     for (const auto& [gv, func] : program->functions_) {
       if (!func) continue;
       if (func->func_type_ == FunctionType::Graph) {
         VerifySignature(func, diagnostics);
         if (func->body_) {
           VerifyReturns(func, program, diagnostics);
-          GraphBodyChecker body_checker(program, func, diagnostics);
+          const auto& topology_scalars =
+              graph_replay::ReplayInvariantSet::FixedScalarsForGraph(fixed_scalars, func);
+          GraphBodyChecker body_checker(program, func, diagnostics, topology_scalars);
           body_checker.VisitStmt(func->body_);
-          if (body_checker.count() == 0) {
-            diagnostics.emplace_back(DiagnosticSeverity::Error, "GraphBoundaryLegalized", 0,
-                                     "Graph function '" + func->name_ +
-                                         "' launches no tasks; the runtime refuses a node count of zero.",
-                                     func->span_);
+          if (body_checker.min_count() == 0) {
+            diagnostics.emplace_back(
+                DiagnosticSeverity::Error, "GraphBoundaryLegalized", 0,
+                "Graph function '" + func->name_ +
+                    "' launches no tasks on at least one path; the runtime refuses a node count of zero.",
+                func->span_);
           }
           if (body_checker.count() > kMaxGraphNodes) {
             diagnostics.emplace_back(

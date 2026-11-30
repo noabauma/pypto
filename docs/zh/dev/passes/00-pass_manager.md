@@ -2,6 +2,10 @@
 
 用于组织和执行中间表示 (IR) 变换 Pass 的框架，支持属性 (Property) 跟踪、插桩和基于策略的优化流水线，作用于 Program。
 
+初始作用域提取阶段依次运行 `OutlineSimtScopes` 和 `OutlineRegScopes`，早于
+内联、SSA 转换和 mixed-kernel 拆分。两者都在 Program 中显式生成设备辅助函数；
+VF 辅助函数使用同步调用以及现有参数和返回契约。
+
 ## 概述
 
 | 组件 | 描述 |
@@ -50,6 +54,7 @@
 | `OutParamNotShadowed` | Out/InOut 参数未被创建 tensor 的算子重新赋值 |
 | `NoNestedInCore` | 无嵌套 InCore 作用域（ScopeStmt 内再嵌 ScopeStmt） |
 | `InOutUseValid` | 调用之后不再读取以 InOut/Out 传入的变量（RFC #1026） |
+| `HardwareLoopContractValid` | Require 策略合法且仅用于 Sequential 循环；资格及最终产物证据在 codegen 检查 |
 | `PipelineLoopValid` | 双向不变量：`ForStmt.kind_ == Pipeline` ⇔ 带有 `pipeline_stages` 属性 |
 | `PipelineResolved` | 不再残留 `ForKind::Pipeline`；由 CanonicalizeIOOrder 产生 |
 | `CallDirectionsResolved` | 每个非 builtin Call 都带有显式的 `attrs['arg_directions']` |
@@ -58,12 +63,12 @@
 | `OrchestrationReferencesResolved` | `FunctionType::Orchestration` 函数体内每一个非 builtin Call 必须对应到 Program 中存在的 Function |
 | `TensorViewCanonical` | TensorView 规范性已验证（弱模式：允许空 stride；严格模式：要求已材料化，RFC #1300 §2.2） |
 | `ArrayNotEscaped` | ArrayType 不会出现在函数参数或返回类型中 |
-| `CommDomainScopesMaterialized` | host_orch 函数体已被 CommDomainScopeStmt 包裹，且 `pld.tensor.window` 结果类型带有 `DistributedTensorType::window_buffer_` 反向引用 |
+| `CommDomainScopesMaterialized` | host_orch 函数体已被 CommDomainScopeStmt 包裹，`pld.tensor.window` 结果类型带有 `DistributedTensorType::window_buffer_` 反向引用 |
 | `DistTensorCtxMaterialized` | host orchestration 之外不再残留 `pld.system.get_comm_ctx`；每个 chip-orchestration / device 通信上下文都是可追溯到参数的显式 CommCtxType SSA 值 |
 | `RuntimeScopesMaterialized` | Orchestration 函数带有显式的 RuntimeScopeStmt 节点，codegen 不再隐式生成 `SIMPLER_SCOPE()` 包裹 |
 | `AssignTypeSymmetry` | 每个只被定义一次的 Var，在其定义所在的 AssignStmt 上满足 `structural_equal(var->GetType(), value->GetType())`（memref 作为分配细节被排除；pre-SSA 的重绑定没有唯一定义值） |
 | `ManualDepsOnSubmitOnly` | 普通跨函数 Call 不携带 `attrs["manual_dep_edges"]`——手写依赖边只存在于 `Submit::deps_` |
-| `ReturnParamsExplicit` | InCore/Group/Spmd/Graph 的 tensor 返回值按指针恒等引用函数参数（#1702、#2601） |
+| `ReturnParamsExplicit` | InCore/Group/Spmd/Graph/Orchestration 中属于参数回写的 tensor 返回值按指针恒等引用函数参数；新分配输出和标量返回不受此约束（#1702、#2601） |
 | `UnrollResolved` | 不再残留 `ForKind::Unroll`；由 UnrollLoops 产生 |
 | `AivSplitValid` | SplitAivScopeStmt 区域结构合法：区域内无 cube 计算与 split 轴 reduce，边界算子只出现在区域内 |
 | `HardSyncallOccupancyValid` | 每个硬 (FFTS) `system.syncall` 都在满占用下启动——部分或超额启动会导致设备侧死锁 (507018) |
@@ -106,6 +111,9 @@ struct PassProperties {
 
 | Pass | 所需 | 产生 | 失效 |
 | ---- | ---- | ---- | ---- |
+| LowerGraphForRuntime | — | — | InlineFunctionsEliminated |
+| OutlineSimtScopes | — | — | SSAForm |
+| OutlineRegScopes | — | — | SSAForm |
 | InlineFunctions | — | InlineFunctionsEliminated | — |
 | UnrollLoops | — | UnrollResolved | — |
 | CtrlFlowTransform | — | StructuredCtrlFlow | — |
@@ -117,6 +125,7 @@ struct PassProperties {
 | OutlineGraphScopes | SSAForm | SSAForm, GraphOutlined | — |
 | OutlineIncoreScopes | SSAForm | SSAForm, SplitIncoreOrch, AivSplitValid | — |
 | OutlineClusterScopes | SSAForm | SSAForm, ClusterOutlined | — |
+| DeduplicateOutlinedKernels | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | — |
 | ConvertTensorToTileOps | SSAForm, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, IncoreTileOps, NormalizedStmtStructure, AivSplitValid | AivSplitValid |
 | OptimizeOrchTensors | SplitIncoreOrch, IncoreTileOps | SplitIncoreOrch, IncoreTileOps | — |
 | LowerCompositeOps | — | — | — |
@@ -138,7 +147,9 @@ struct PassProperties {
 | LowerPipelineLoops | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | — |
 | CanonicalizeIOOrder | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, PipelineResolved | — |
 | MaterializeTensorStrides | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, TensorViewCanonical | — |
-| InitMemRef | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred | HasMemRefs, NormalizedStmtStructure | SSAForm |
+| MaterializeSimtOutputs | SSAForm, TileMemoryInferred | SimtOutputsMaterialized | HasMemRefs, AllocatedMemoryAddr |
+| SpecializeSimtHelpers | SSAForm | SimtSpecialized | — |
+| InitMemRef | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, SimtOutputsMaterialized | HasMemRefs, NormalizedStmtStructure | SSAForm |
 | MaterializeSemanticAliases | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D, NormalizedStmtStructure | NormalizedStmtStructure | — |
 | MemoryReuse | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D, NormalizedStmtStructure | NormalizedStmtStructure | — |
 | VerifyTileStorage | — | TileStorageLegalized | — |
@@ -415,7 +426,7 @@ class PassPipeline {
 | 流水线入口 | TypeChecked, BreakContinueValid, NoRedundantBlocks, InOutUseValid, ManualDepsOnSubmitOnly, AtomicAddDtypeValid |
 | ConvertToSSA | SSAForm |
 | OutlineIncoreScopes | AivSplitValid |
-| ConvertTensorToTileOps | AivSplitValid *（重新验证——本 Pass 会先失效它，参见 [11](11-convert_tensor_to_tile_ops.md)）* |
+| ConvertTensorToTileOps | AivSplitValid *（重新验证——本 Pass 会先失效它，参见 [12](13-convert_tensor_to_tile_ops.md)）* |
 | InferTileMemorySpace | AivSplitValid *（重新验证）*、TileMemoryInferred、AccToGmStoreValid、AccCompactValid |
 | ExpandMixedKernel | MixedKernelExpanded、HardSyncallOccupancyValid、AccCompactValid *（重新验证）* |
 | NormalizeReturnOrder | ReturnParamsExplicit |
@@ -479,58 +490,64 @@ with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.A
 
 ### 策略补充说明
 
+`Default` 流水线先运行 [LowerGraphForRuntime](01-lower_graph_for_runtime.md)。
+TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给作用域提取和
+边界合法化。SIMT 和寄存器作用域的提取均在 `InlineFunctions` 前运行。
+
 `Default` 的 PTO tile 阶段顺序为：
 
-1. [`LowerCompositeOps`](13-lower_composite_ops.md)
-2. [`FlattenTileNdTo2D`](14-flatten_tile_nd_to_2d.md)
-3. [`BlockNzTensorViews`](15-block_nz_tensor_views.md)
-4. [`BlockMxScaleTensorViews`](16-block_mx_scale_tensor_views.md)
-5. [`LegalizeTileCast`](17-legalize_tile_cast.md)（把目标 ISA 无法用单条 `pto.tcvt` 表达的 `tile.cast` 展开为原生 cast 链）
-6. [`AutoTileMatmulL0`](18-auto_tile_matmul_l0.md)
-7. [`CanonicalizeTileSlice`](19-canonicalize_tile_slice.md)
+1. [`LowerCompositeOps`](15-lower_composite_ops.md)
+2. [`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md)
+3. [`BlockNzTensorViews`](17-block_nz_tensor_views.md)
+4. [`LegalizeMxScaleTensorViews`](18-block_mx_scale_tensor_views.md)
+5. [`LegalizeTileCast`](19-legalize_tile_cast.md)（把目标 ISA 无法用单条 `pto.tcvt` 表达的 `tile.cast` 展开为原生 cast 链）
+6. [`AutoTileMatmulL0`](20-auto_tile_matmul_l0.md)
+7. [`CanonicalizeTileSlice`](21-canonicalize_tile_slice.md)
 8. `InferTileMemorySpace`
-9. [`InsertMxScaleAddr`](21-insert_mx_scale_addr.md)（Ascend950 MX 路径；在内存空间解析后插入内部 scale 地址绑定）
-10. [`ResolveBackendOpLayouts`](22-resolve_backend_op_layouts.md)（pass 内部已自动归一化语句结构）
-11. [`LowerAutoVectorSplit`](23-lower_auto_vector_split.md)（在用自动拆分下降路径；在 ExpandMixedKernel 之前把 AUTO `pl.split` 混合 InCore 函数转换为显式 `split_aiv` 形态）
+9. [`InsertMxScaleAddr`](23-insert_mx_scale_addr.md)（Ascend950 MX 路径；在内存空间解析后插入内部 scale 地址绑定）
+10. [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md)（pass 内部已自动归一化语句结构）
+11. [`LowerAutoVectorSplit`](25-lower_auto_vector_split.md)（在 ExpandMixedKernel 之前准备显式 `split_aiv` 边界；保留用户编写的 body，并拒绝混合函数级 AUTO 拆半）
 12. `ExpandMixedKernel`
-13. [`InjectGMPipeBuffer`](25-inject_gm_pipe_buffer.md)
-14. [`SplitVectorKernel`](26-split_vector_kernel.md)（仅为 split_aiv 函数打属性 + 处理无拆分双 AIV 路径）
-15. [`StampTfreeSplit`](27-stamp_tfree_split.md)（把每个跨核 tpop 的 split/pipe-id 复制到与之配对的 tfree 算子上）
+13. [`InjectGMPipeBuffer`](27-inject_gm_pipe_buffer.md)
+14. [`SplitVectorKernel`](28-split_vector_kernel.md)（仅为 split_aiv 函数打属性 + 处理无拆分双 AIV 路径）
+15. [`StampTfreeSplit`](29-stamp_tfree_split.md)（把每个跨核 tpop 的 split/pipe-id 复制到与之配对的 tfree 算子上）
 16. `NormalizeReturnOrder`
-17. [`SkewCrossCorePipeline`](29-skew_cross_core_pipeline.md)（cube/vector 跨核软流水 skew；紧接在 LowerPipelineLoops 之前运行）
-18. [`LowerPipelineToSlots`](30-lower_pipeline_to_slots.md)（把合格的 `pl.pipeline` 循环体改为轮转一个分配的多个 slot，而不是复制；自门控于 `memory_planner=PTOAS`，未处理的循环原样留给 `LowerPipelineLoops`）
-19. [`LowerPipelineLoops`](31-lower_pipeline_loops.md)
-20. [`CanonicalizeIOOrder`](32-canonicalize_io_order.md)
-21. [`MaterializeTensorStrides`](33-materialize_tensor_strides.md) —— 自 RFC #1300 P6 起接入默认 pipeline
-22. `InitMemRef`
-23. [`MaterializeSemanticAliases`](35-materialize_semantic_aliases.md)（语义强制别名：循环 carry / 原地；总是运行）
-24. `MemoryReuse`
-25. `AllocateMemoryAddr`
-26. [`FoldNoOpReshape`](38-fold_no_op_reshape.md)
-27. [`FuseCreateAssembleToSlice`](39-fuse_create_assemble_to_slice.md)
-28. [`LowerL2TensorCollectives`](40-lower_l2_tensor_collectives.md)（分布式：写在 CHIP orchestration 函数体里的托管集合通信 -> 一个本地 builtin AIV task；放在此处是为了让改写后的调用像任何 kernel 调用一样推导出实参方向与 TensorMap 任务依赖边）
-29. [`LegalizeSpmdLaunches`](41-legalize_spmd_launches.md)
-30. [`DeriveCallDirections`](42-derive_call_directions.md)
-31. [`AutoDeriveTaskDependencies`](43-auto_derive_task_dependencies.md)（runtime scope 编译器依赖；AUTO-scope 分析需要显式开启）
-32. [`ExpandManualPhaseFence`](44-expand_manual_phase_fence.md)（manual-scope phase-fence TaskId 依赖压缩）
-33. [`SynthesizeAllReduceSignals`](45-synthesize_allreduce_signals.md)（分布式：host allreduce optional signal -> explicit internal signal IR）
-34. [`MaterializeCommDomainScopes`](46-materialize_comm_domain_scopes.md)（分布式：构造 WindowBuffer 并写 CommDomainScopeStmt wrappers in each host_orch body；无通信程序为 no-op）
-35. [`LowerHostTensorCollectives`](47-lower_host_tensor_collectives.md)（host-level tensor collectives -> internal builtin chip dispatches）
-36. [`MaterializeDistTensorCtx`](48-materialize_dist_tensor_ctx.md)（为 DistributedTensor 参数显式物化 CommCtx 参数/实参）
-37. `Simplify`
-38. [`LegalizeGraphBoundary`](49-legalize_graph_boundary.md)（把 Graph 体从边界标量派生出来的值上提到调用点，并拒绝 host_build_graph runtime 无法录制的边界；无 Graph 函数的程序为 no-op）
-39. [`MaterializeRuntimeScopes`](50-materialize_runtime_scopes.md)（插入 AUTO RuntimeScopeStmt，使 orchestration codegen 1:1 emit SIMPLER_SCOPE）
-40. [`ClassifyIterArgCarry`](51-classify_iter_arg_carry.md)（把每个 ForStmt iter_arg 标注为平凡别名 / 重绑定 carry，并为 manual-scope TaskId fence 数组定尺）
-41. [`InsertCommFence`](52-insert_comm_fence.md)（在每个发布性写入与释放它的 pld.system.notify 之间插入整张 tensor 的 system.cacheinvalid + GM system.fence；跑在所有语句重排 pass 之后，使插入的 op 一路到 codegen 都紧邻其 notify）
-42. [`MaterializeValidShapeSymbols`](53-materialize_valid_shape_symbols.md)（跑在最后；把设备侧 kernel 无法绑定的 valid_shape 符号转成前置的 Scalar[INDEX] 形参，由调用点传入实际有效范围）
+17. [`SkewCrossCorePipeline`](31-skew_cross_core_pipeline.md)（cube/vector 跨核软流水 skew；紧接在 LowerPipelineLoops 之前运行）
+18. [`LowerPipelineToSlots`](32-lower_pipeline_to_slots.md)（PyPTO 下 opt-in 固定地址单层 Vec 软流水，或 PTOAS 下同轮 slot 轮转；不支持的循环保留 unroll）
+19. [`LowerPipelineLoops`](33-lower_pipeline_loops.md)
+20. [`CanonicalizeIOOrder`](34-canonicalize_io_order.md)
+21. [`MaterializeTensorStrides`](35-materialize_tensor_strides.md) —— 自 RFC #1300 P6 起接入默认 pipeline
+22. [`MaterializeSimtOutputs`](36-materialize_simt_outputs.md)
+23. [`SpecializeSimtHelpers`](37-specialize_simt_helpers.md)
+24. `InitMemRef`
+25. [`MaterializeSemanticAliases`](39-materialize_semantic_aliases.md)（语义强制别名：循环 carry / 原地；总是运行）
+26. `MemoryReuse`
+27. `AllocateMemoryAddr`
+28. [`FoldNoOpReshape`](42-fold_no_op_reshape.md)
+29. [`FuseCreateAssembleToSlice`](43-fuse_create_assemble_to_slice.md)
+30. [`LowerL2TensorCollectives`](44-lower_l2_tensor_collectives.md)（分布式：写在 CHIP orchestration 函数体里的托管集合通信 -> 一个本地 builtin AIV task；放在此处是为了让改写后的调用像任何 kernel 调用一样推导出实参方向与 TensorMap 任务依赖边）
+31. [`LegalizeSpmdLaunches`](45-legalize_spmd_launches.md)
+32. [`DeriveCallDirections`](46-derive_call_directions.md)
+33. [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md)（runtime scope 编译器依赖；AUTO-scope 分析需要显式开启）
+34. [`ExpandManualPhaseFence`](48-expand_manual_phase_fence.md)（manual-scope phase-fence TaskId 依赖压缩）
+35. [`SynthesizeAllReduceSignals`](49-synthesize_allreduce_signals.md)（分布式：host allreduce optional signal -> explicit internal signal IR）
+36. [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)（分布式：构造 WindowBuffer 并写 CommDomainScopeStmt wrappers in each host_orch body；无通信程序为 no-op）
+37. [`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md)（host-level tensor collectives -> internal builtin chip dispatches）
+38. [`MaterializeDistTensorCtx`](52-materialize_dist_tensor_ctx.md)（为 DistributedTensor 参数显式物化 CommCtx 参数/实参）
+39. `Simplify`
+40. [`LegalizeGraphBoundary`](53-legalize_graph_boundary.md)（把 Graph 体从边界标量派生出来的值上提到调用点，并拒绝 host_build_graph runtime 无法录制的边界；无 Graph 函数的程序为 no-op）
+41. [`MaterializeRuntimeScopes`](54-materialize_runtime_scopes.md)（插入 AUTO RuntimeScopeStmt，使 orchestration codegen 1:1 emit SIMPLER_SCOPE）
+42. [`ClassifyIterArgCarry`](55-classify_iter_arg_carry.md)（把每个 ForStmt iter_arg 标注为平凡别名 / 重绑定 carry，并为 manual-scope TaskId fence 数组定尺）
+43. [`InsertCommFence`](56-insert_comm_fence.md)（在每个发布性写入与释放它的 pld.system.notify 之间插入整张 tensor 的 system.cacheinvalid + GM system.fence；跑在所有语句重排 pass 之后，使插入的 op 一路到 codegen 都紧邻其 notify）
+44. [`MaterializeValidShapeSymbols`](57-materialize_valid_shape_symbols.md)（跑在最后；把设备侧 kernel 无法绑定的 valid_shape 符号转成前置的 Scalar[INDEX] 形参，由调用点传入实际有效范围）
 
-[`ResolveBackendOpLayouts`](22-resolve_backend_op_layouts.md) 会根据
+[`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) 会根据
 backend 注册的 layout 元数据修复受约束的逐元素 tile 操作。对于当前 PTO
 上要求 `row_major` 的逐元素算子，它会在受约束 use-site 把 `[N, 1]`
 向量操作数改写成 `[1, N]` 的 `tile.reshape`，其 layout 由目标 shape
 自动推导为 `row_major`，并在需要时把结果 reshape 回原始向量 shape。
 
-[`NormalizeReturnOrder`](28-normalize_return_order.md) 对 InCore 函数的 `ReturnStmt::value_` 重新排序，使
+[`NormalizeReturnOrder`](30-normalize_return_order.md) 对 InCore 函数的 `ReturnStmt::value_` 重新排序，使
 `return[i]` 对应声明顺序中第 i 个 `Out`/`InOut` 参数，并同步更新调用点的
 `TupleGetItemExpr` 索引。这样编排代码生成可以直接通过
 `out_indices[i]` 查找输出参数，而不需要追踪 `tile.store`/yield 链。该 pass
@@ -582,7 +599,7 @@ print(p.get_produced_properties())   # {SSAForm}
 - `tests/ut/ir/transforms/test_pass_manager.py` — PassManager 向后兼容性测试
 - `tests/ut/conftest.py` — 为所有测试启用 BEFORE_AND_AFTER 验证的 autouse fixture
 
-设置 `enable_buffer_ir=True` 时，最终的 [LowerTileToBuffer](54-lower_tile_to_buffer.md)
+设置 `enable_buffer_ir=True` 时，最终的 [LowerTileToBuffer](58-lower_tile_to_buffer.md)
 位于 `MaterializeValidShapeSymbols` 之后，将完成规划的设备 Tile 存储转换为经过验证的显式 Buffer 操作。
 创建和运行 pass manager 时必须保持该迁移选项一致。
 
@@ -591,3 +608,6 @@ print(p.get_produced_properties())   # {SSAForm}
 `LowerAutoVectorSplit` 要求 `AivSplitValid` 并产生 `AivSplitLoweredValid`。
 `ExpandMixedKernel` 消费保留/合成的区域以及受支持的 flat fallback，然后使 lowered
 属性失效。pass 顺序不变。
+
+默认 Buffer 路径在存储合法化前选择完整支持的 kernel，详见
+[整函数选择](58-lower_tile_to_buffer.md#默认整函数选择)。

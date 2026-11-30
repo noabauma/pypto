@@ -48,10 +48,10 @@ def _collect_tensor_ops_in_orch(program):
             super().__init__()
             self.ops = []
 
-        def visit_assign_stmt(self, stmt):
-            if hasattr(stmt.value, "op") and stmt.value.op.name.startswith("tensor."):
-                self.ops.append(stmt.value.op.name)
-            super().visit_assign_stmt(stmt)
+        def visit_assign_stmt(self, op):
+            if isinstance(op.value, ir.Call) and op.value.op.name.startswith("tensor."):
+                self.ops.append(op.value.op.name)
+            super().visit_assign_stmt(op)
 
     all_ops = []
     for func in program.functions.values():
@@ -116,6 +116,57 @@ class TestFuseCreateAssembleToSlice:
                     row: pl.Tensor[[1, 8], pl.FP32] = pl.slice(out, [1, 8], [r, 0])
                     row = self.fill_row(x, r, row)
                 return out
+
+        after = _run_prereqs_and_fuse(Before)
+        expected = _run_prereqs_only(Expected)
+        ir.assert_structural_equal(after, expected)
+
+    def test_reshape_source_not_fused(self):
+        """A reshape changes which destination rows and columns are assembled."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def fill(
+                self,
+                x: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
+                tile = pl.load(x, [0, 0], [4, 16])
+                return pl.store(tile, [0, 0], out)
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def orch(
+                self,
+                x: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                local = pl.create_tensor([4, 16], dtype=pl.FP32)
+                local = self.fill(x, local)
+                reshaped = pl.reshape(local, [8, 8])
+                return pl.assemble(out, reshaped, [0, 0])
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def fill(
+                self,
+                x: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
+            ) -> pl.Tensor[[4, 16], pl.FP32]:
+                tile = pl.load(x, [0, 0], [4, 16])
+                return pl.store(tile, [0, 0], out)
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def orch(
+                self,
+                x: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                local = pl.create_tensor([4, 16], dtype=pl.FP32)
+                local = self.fill(x, local)
+                reshaped = pl.reshape(local, [8, 8])
+                return pl.assemble(out, reshaped, [0, 0])
 
         after = _run_prereqs_and_fuse(Before)
         expected = _run_prereqs_only(Expected)

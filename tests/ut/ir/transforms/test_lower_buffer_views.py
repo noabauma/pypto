@@ -13,10 +13,13 @@ from pathlib import Path
 
 import pypto.language as pl
 import pytest
+import torch
+from buffer_pipeline_utils import buffer_recipe_pipeline
 from pypto import DataType, ir, passes
 from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
+from pypto.debug import torch_codegen
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import codegen
 
@@ -180,7 +183,7 @@ class ReshapedLoad:
 """)
 
 
-@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910B, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 @pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize(
     "planned,dtype_name",
@@ -194,8 +197,8 @@ def test_automatic_views_compile_without_new_allocations_or_data_copies(
         result = _lower(_planned_program(addressed), planner)
     else:
         with passes.PassContext([], memory_planner=planner, enable_buffer_ir=True):
-            manager = PassManager.get_strategy(OptimizationStrategy.Default)
-            result = manager.run_passes(_reshaped_load(dtype_name))
+            manager = buffer_recipe_pipeline()
+            result = manager.run(_reshaped_load(dtype_name))
     restored = _verify_round_trip(result)
     assert len(_calls(restored, "buffer.alloc")) == 1
     text = codegen.PTOCodegen().generate(restored, emit_tile_addr=False, emit_source_loc=False)
@@ -207,11 +210,298 @@ def test_automatic_views_compile_without_new_allocations_or_data_copies(
         pytest.skip("PTOAS is not available")
     source, output = tmp_path / "lowered_views.pto", tmp_path / "lowered_views.cpp"
     source.write_text(text)
-    arch = "a2" if ascend_backend == BackendType.Ascend910B else "a5"
+    arch = "a2" if ascend_backend == BackendType.Ascend910 else "a5"
     _run_ptoas(
         str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"]
     )
     assert "TRESHAPE(" in output.read_text()
+
+
+_WINDOW_PROGRAMS = """
+@pl.program
+class StaticWindow:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64, 64], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
+               ) -> pl.Tensor[[32, 32], pl.FP32]:
+        whole = pl.load(x, [0, 0], [64, 64])
+        window = pl.tile.slice(whole, [16, 32], [16, 32])
+        doubled = pl.add(window, window)
+        canvas = pl.tile.full([32, 32], dtype=pl.FP32, value=0.0)
+        placed = pl.tile.assemble(canvas, doubled, [16, 0])
+        result = pl.store(placed, [0, 0], out)
+        return result
+
+@pl.program
+class RuntimeWindow:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64, 64], pl.FP32], row: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        whole = pl.load(x, [0, 0], [64, 64])
+        window = pl.tile.slice(whole, [16, 64], [row, 0])
+        doubled = pl.add(window, window)
+        result = pl.store(doubled, [0, 0], out)
+        return result
+
+@pl.program
+class RuntimeValid:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 64], pl.FP32], cols: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        loaded: pl.Tile[[16, 64], pl.FP32] = pl.tile.load(
+            x, [0, 0], [16, 64], [16, cols], target_memory=pl.MemorySpace.Vec)
+        doubled = pl.add(loaded, loaded)
+        result = pl.store(doubled, [0, 0], out)
+        return result
+
+@pl.program
+class NarrowedValid:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16, 64], pl.FP32], cols: pl.Scalar[pl.INDEX],
+               out: pl.Out[pl.Tensor[[16, 64], pl.FP32]]) -> pl.Tensor[[16, 64], pl.FP32]:
+        loaded = pl.load(x, [0, 0], [16, 64])
+        narrowed = pl.tile.set_validshape(loaded, 16, cols)
+        doubled = pl.add(narrowed, narrowed)
+        result = pl.store(doubled, [0, 0], out)
+        return result
+"""
+
+
+def _window_program(name: str) -> ir.Program:
+    source = _WINDOW_PROGRAMS.split("@pl.program")
+    (text,) = [block for block in source if f"class {name}:" in block]
+    return pl.parse_program("@pl.program" + text)
+
+
+def _buffer_type(call: ir.Call) -> ir.BufferType:
+    assert isinstance(call.type, ir.BufferType)
+    return call.type
+
+
+def _lower_default(program: ir.Program, planner: passes.MemoryPlanner) -> ir.Program:
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=True):
+        return _verify_round_trip(buffer_recipe_pipeline().run(program))
+
+
+def _compile(tmp_path: Path, program: ir.Program, backend: BackendType, addressed: bool) -> str:
+    text = codegen.PTOCodegen().generate(program, emit_tile_addr=False, emit_source_loc=False)
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    source, output = tmp_path / "window.pto", tmp_path / "window.cpp"
+    source.write_text(text)
+    arch = "a2" if backend == BackendType.Ascend910 else "a5"
+    _run_ptoas(
+        str(source), str(output), [f"--pto-arch={arch}", f"--pto-level={'level3' if addressed else 'level2'}"]
+    )
+    return text
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_slice_and_assemble_become_use_site_windows(
+    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner
+) -> None:
+    program = _window_program("StaticWindow")
+    addressed = planner != passes.MemoryPlanner.PTOAS
+    lowered = _lower_default(program, planner)
+    windows = _calls(lowered, "buffer.subview")
+    # Slice window and assemble window, each with an explicit valid clause.
+    typed = [call for call in windows if _buffer_type(call).dtype == DataType.FP32]
+    assert len(typed) == 2 and all(len(call.args) == 3 for call in typed)
+    assert len(_calls(lowered, "buffer.copy")) == 1
+    text = _compile(tmp_path, lowered, ascend_backend, addressed)
+    assert "valid [" in text and "pto.tmov ins(" in text
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+def test_runtime_slice_offset_stays_an_operand_of_its_window(
+    tmp_path: Path, ascend_backend: BackendType
+) -> None:
+    lowered = _lower_default(_window_program("RuntimeWindow"), passes.MemoryPlanner.PTOAS)
+    (window,) = [
+        call for call in _calls(lowered, "buffer.subview") if _buffer_type(call).dtype == DataType.FP32
+    ]
+    offsets = window.args[1]
+    assert isinstance(offsets, ir.MakeTuple) and not isinstance(offsets.elements[0], ir.ConstInt)
+    _compile(tmp_path, lowered, ascend_backend, addressed=False)
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_runtime_window_destination_is_separated_from_parent(
+    tmp_path: Path,
+    ascend_backend: BackendType,
+    planner: passes.MemoryPlanner,
+) -> None:
+    # Low-level pipelines also constrain the whole parent's allocation when
+    # the window offset is unknown. Default selection still excludes this form.
+    lowered = _lower_default(_window_program("RuntimeWindow"), planner)
+    _compile(tmp_path, lowered, ascend_backend, addressed=True)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("planner", _PLANNERS)
+# NarrowedValid shares one handle: the load states its full extents, then
+# set_validshape narrows them, then the sum states its own.
+@pytest.mark.parametrize("name,updates", [("RuntimeValid", 2), ("NarrowedValid", 3)])
+def test_runtime_valid_extents_update_the_handle_metadata(
+    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner, name: str, updates: int
+) -> None:
+    lowered = _lower_default(_window_program(name), planner)
+    assert len(_calls(lowered, "buffer.set_validshape")) == updates
+    dynamic = [call for call in _calls(lowered, "buffer.alloc") if -1 in list(_buffer_type(call).valid_shape)]
+    extents = [call.args[0] for call in dynamic]
+    assert extents and all(isinstance(value, ir.MakeTuple) and len(value.elements) == 2 for value in extents)
+    text = _compile(tmp_path, lowered, ascend_backend, planner != passes.MemoryPlanner.PTOAS)
+    assert "v_row=?, v_col=?" in text and text.count("pto.set_validshape") == updates
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_rank_reducing_slice_is_rejected_even_when_type_inference_pads_to_rank_two(planner):
+    @pl.program
+    class ColumnSlice:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, x: pl.Tensor[[16, 32], pl.FP32], out: pl.Out[pl.Tensor[[1, 16], pl.FP32]]
+        ) -> pl.Tensor[[1, 16], pl.FP32]:
+            whole = pl.load(x, [0, 0], [16, 32])
+            column = pl.tile.slice(whole, [16, 1], [0, 0], drop_dims=[1])
+            result = pl.store(column, [0, 0], out)
+            return result
+
+    with pytest.raises(ValueError, match="rank-reducing tile.slice"):
+        _lower_default(ColumnSlice, planner)
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("valid", ["[16, cols]", "[rows, 32]", "[rows, cols]"])
+@pytest.mark.parametrize("operation", ["pl.add(window, window)", "pl.add(window, loaded)", "pl.exp(window)"])
+def test_runtime_valid_window_arithmetic_compiles(
+    tmp_path: Path, ascend_backend: BackendType, valid: str, operation: str
+) -> None:
+    program = pl.parse_program(f"""
+@pl.program
+class WindowArithmetic:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64, 64], pl.FP32], rows: pl.Scalar[pl.INDEX],
+               cols: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
+               ) -> pl.Tensor[[16, 32], pl.FP32]:
+        whole = pl.load(x, [0, 0], [64, 64])
+        window = pl.tile.slice(whole, [16, 32], [0, 0], valid_shape={valid})
+        loaded = pl.tile.load(x, [0, 0], [16, 32], {valid}, target_memory=pl.MemorySpace.Vec)
+        computed = {operation}
+        result = pl.store(computed, [0, 0], out)
+        return result
+""")
+    lowered = _lower_default(program, passes.MemoryPlanner.PTOAS)
+    assert not _calls(lowered, "buffer.copy")
+    text = _compile(tmp_path, lowered, ascend_backend, addressed=False)
+    assert "pto.subview" in text and "pto.set_validshape" in text
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("valid", ["[16, cols]", "[rows, 32]", "[rows, cols]"])
+@pytest.mark.parametrize("source", ["loaded", "window"])
+def test_runtime_valid_assemble_compiles(
+    tmp_path: Path, ascend_backend: BackendType, valid: str, source: str
+) -> None:
+    program = pl.parse_program(f"""
+@pl.program
+class RuntimeAssemble:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[64, 32], pl.FP32], rows: pl.Scalar[pl.INDEX],
+               cols: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
+               ) -> pl.Tensor[[32, 32], pl.FP32]:
+        whole = pl.load(x, [0, 0], [64, 32])
+        window = pl.tile.slice(whole, [16, 32], [0, 0], valid_shape={valid})
+        loaded = pl.tile.load(x, [0, 0], [16, 32], {valid}, target_memory=pl.MemorySpace.Vec)
+        canvas = pl.tile.full([32, 32], dtype=pl.FP32, value=0.0)
+        assembled = pl.tile.assemble(canvas, {source}, [16, 0])
+        result = pl.store(assembled, [0, 0], out)
+        return result
+""")
+    lowered = _lower_default(program, passes.MemoryPlanner.PTOAS)
+    (copy,) = _calls(lowered, "buffer.copy")
+    ir.assert_structural_equal(copy.args[0].type, copy.args[1].type)
+    text = _compile(tmp_path, lowered, ascend_backend, addressed=False)
+    assert "pto.tmov ins(" in text
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("planner", _PLANNERS)
+def test_assemble_preserves_a_partially_valid_target(
+    tmp_path: Path, ascend_backend: BackendType, planner: passes.MemoryPlanner
+) -> None:
+    @pl.program
+    class GrowValidTarget:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
+        ) -> pl.Tensor[[32, 32], pl.FP32]:
+            target = pl.tile.load(x, [0, 0], [32, 32], [16, 32], target_memory=pl.MemorySpace.Vec)
+            source = pl.load(x, [16, 0], [16, 32])
+            assembled = pl.tile.assemble(target, source, [16, 0])
+            result = pl.store(assembled, [0, 0], out)
+            return result
+
+    lowered = _lower_default(GrowValidTarget, planner)
+    copies = _calls(lowered, "buffer.copy")
+    assert copies
+    for copy in copies:
+        ir.assert_structural_equal(copy.args[0].type, copy.args[1].type)
+    text = _compile(tmp_path, lowered, ascend_backend, addressed=planner != passes.MemoryPlanner.PTOAS)
+    assert "pto.tmov ins(" in text
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("enabled", [None, True, False])
+@pytest.mark.parametrize("dtype_name", ["FP16", "BF16", "FP32", "INT32"])
+def test_default_reshape_preserves_bytes_in_debug(planner, enabled, dtype_name):
+    options = {} if enabled is None else {"enable_buffer_ir": enabled}
+    with passes.PassContext([], memory_planner=planner, **options):
+        result = PassManager(OptimizationStrategy.Default).run_passes(_reshaped_load(dtype_name))
+    kernel = result.get_function("kernel")
+    assert kernel is not None
+    assert kernel.ir_stage == (
+        ir.FunctionIRStage.Functional if enabled is False else ir.FunctionIRStage.Buffer
+    )
+    if enabled is False:
+        return
+    restored = _verify_round_trip(result)
+    assert len(_calls(restored, "buffer.alloc")) == 1
+    assert not _calls(restored, "buffer.copy")
+    dtype = {"FP16": torch.float16, "BF16": torch.bfloat16, "FP32": torch.float32, "INT32": torch.int32}[
+        dtype_name
+    ]
+    source = torch.arange(512).remainder(113).to(dtype).reshape(16, 32)
+    output = torch.full((8, 64), -777, dtype=dtype)
+    namespace = {}
+    exec(torch_codegen(restored), namespace)  # noqa: S102
+    namespace["kernel"](source, output)
+    torch.testing.assert_close(output, source.reshape(8, 64), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize("offset", [0, 32, 64, 1024])
+def test_default_planned_window_keeps_capacity_and_aliases(planner, offset):
+    original = _planned_program(planner != passes.MemoryPlanner.PTOAS, offset=offset)
+    with passes.PassContext([], memory_planner=planner):
+        selected = passes.select_buffer_ir_functions()(original)
+    kernel = selected.get_function("kernel")
+    assert kernel is not None and kernel.attrs["buffer_ir_selected"] is True
+    result = _verify_round_trip(_lower(selected, planner))
+    assert len(_calls(result, "buffer.alloc")) == 1
+    assert not _calls(result, "buffer.copy")
+    output = torch.full((16, 64), -777.0)
+    namespace = {}
+    exec(torch_codegen(result), namespace)  # noqa: S102
+    namespace["kernel"](output)
+    torch.testing.assert_close(output, torch.full_like(output, 1.25), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("offset", [-32, 16])
+def test_default_selection_rejects_unaligned_or_negative_windows(offset):
+    selected = passes.select_buffer_ir_functions()(_planned_program(False, offset=offset))
+    kernel = selected.get_function("kernel")
+    assert kernel is not None and kernel.attrs["buffer_ir_selected"] is False
 
 
 if __name__ == "__main__":

@@ -109,6 +109,7 @@ set(PYPTO_SOURCES
     src/core/error.cpp
 
     # IR - Core
+    src/ir/transforms/utils/hardware_loop_analysis.cpp
     src/ir/builder.cpp
     src/ir/core.cpp
     src/ir/expr.cpp
@@ -116,16 +117,25 @@ set(PYPTO_SOURCES
     src/ir/memref.cpp
     src/ir/op_registry.cpp
     src/ir/program.cpp
+    src/ir/simt_analysis.cpp
     src/ir/stmt.cpp
     src/ir/type.cpp
 
     # IR - Operators
+    src/ir/op/simt_ops.cpp
+    src/ir/op/simt_math_ops.cpp
+    src/ir/op/buffer_ops/conversion.cpp
+    src/ir/op/buffer_ops/indexed.cpp
     src/ir/op/buffer_ops/elementwise.cpp
     src/ir/op/buffer_ops/matrix.cpp
     src/ir/op/buffer_ops/memory.cpp
+    src/ir/op/buffer_ops/axis.cpp
+    src/ir/op/buffer_ops/transpose.cpp
     src/ir/op/buffer_ops/view.cpp
+    src/ir/op/reg_ops/reg_ops.cpp
     src/ir/op/tile_ops/batch_matmul.cpp
     src/ir/op/tile_ops/broadcast.cpp
+    src/ir/op/tile_ops/dequant.cpp
     src/ir/op/tile_ops/elementwise.cpp
     src/ir/op/tile_ops/matmul.cpp
     src/ir/op/tile_ops/matmul_mx.cpp
@@ -145,11 +155,15 @@ set(PYPTO_SOURCES
     src/ir/op/sync_ops/launch.cpp
     src/ir/op/distributed/memory.cpp
     src/ir/op/distributed/world_size.cpp
+    src/ir/op/distributed/num_workers.cpp
     src/ir/op/distributed/remote_load.cpp
     src/ir/op/distributed/remote_store.cpp
     src/ir/op/distributed/collective.cpp
     src/ir/op/distributed/get.cpp
     src/ir/op/distributed/put.cpp
+    src/ir/op/distributed/get_async.cpp
+    src/ir/op/distributed/put_async.cpp
+    src/ir/op/distributed/async_session.cpp
     src/ir/op/distributed/get_comm_ctx.cpp
     src/ir/op/distributed/system.cpp
     src/ir/op/distributed/allreduce.cpp
@@ -197,8 +211,18 @@ set(PYPTO_SOURCES
     src/ir/transforms/classify_iter_arg_carry_pass.cpp
     src/ir/transforms/fuse_create_assemble_to_slice_pass.cpp
     src/ir/transforms/memory_reuse_pass.cpp
+    src/ir/transforms/memory_reuse/allocation_constraints.cpp
+    src/ir/transforms/memory_reuse/lifetime_analysis.cpp
+    src/ir/transforms/memory_reuse/packing.cpp
+    src/ir/transforms/memory_reuse/semantic_aliases.cpp
+    src/ir/transforms/memory_reuse/storage.cpp
+    src/ir/transforms/memory_reuse/yield_fixup.cpp
     src/ir/transforms/normalize_return_order_pass.cpp
     src/ir/transforms/convert_tensor_to_tile_ops_pass.cpp
+    src/ir/transforms/tensor_to_tile/gm_access.cpp
+    src/ir/transforms/tensor_to_tile/incore_conversion.cpp
+    src/ir/transforms/tensor_to_tile/output_propagation.cpp
+    src/ir/transforms/tensor_to_tile/type_propagation.cpp
     src/ir/transforms/synthesize_allreduce_signals_pass.cpp
     src/ir/transforms/materialize_comm_domain_scopes_pass.cpp
     src/ir/transforms/lower_host_tensor_collectives_pass.cpp
@@ -208,6 +232,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/legalize_graph_boundary_pass.cpp
     src/ir/transforms/materialize_valid_shape_symbols_pass.cpp
     src/ir/transforms/lower_tile_to_buffer_pass.cpp
+    src/ir/transforms/select_buffer_ir_functions_pass.cpp
     src/ir/transforms/optimize_orch_tensors_pass.cpp
     src/ir/transforms/derive_call_directions_pass.cpp
     src/ir/transforms/auto_derive_task_dependencies_pass.cpp
@@ -219,7 +244,26 @@ set(PYPTO_SOURCES
     src/ir/transforms/insert_mx_scale_addr_pass.cpp
     src/ir/transforms/loop_invariant_mat_residency.cpp
     src/ir/transforms/inline_functions_pass.cpp
+    src/ir/transforms/lower_graph_for_runtime_pass.cpp
+    src/ir/transforms/materialize_simt_outputs_pass.cpp
+    src/ir/transforms/outline_simt_scopes_pass.cpp
+    src/ir/transforms/outline_reg_scopes_pass.cpp
+    src/ir/transforms/specialize_simt_helpers_pass.cpp
     src/ir/transforms/init_memref.cpp
+    src/ir/transforms/utils/reg_memory_analysis.cpp
+    src/ir/transforms/lower_composite/lower_composite_all_to_all.cpp
+    src/ir/transforms/lower_composite/lower_composite_all_to_all_v.cpp
+    src/ir/transforms/lower_composite/lower_composite_allgather.cpp
+    src/ir/transforms/lower_composite/lower_composite_allreduce.cpp
+    src/ir/transforms/lower_composite/lower_composite_barrier.cpp
+    src/ir/transforms/lower_composite/lower_composite_broadcast.cpp
+    src/ir/transforms/lower_composite/lower_composite_builder.cpp
+    src/ir/transforms/lower_composite/lower_composite_common.cpp
+    src/ir/transforms/lower_composite/lower_composite_math.cpp
+    src/ir/transforms/lower_composite/lower_composite_mx.cpp
+    src/ir/transforms/lower_composite/lower_composite_reduce_scatter.cpp
+    src/ir/transforms/lower_composite/lower_composite_rules.cpp
+    src/ir/transforms/lower_composite/lower_composite_select.cpp
     src/ir/transforms/lower_composite_ops_pass.cpp
     src/ir/transforms/materialize_tensor_strides_pass.cpp
     src/ir/transforms/ir_property.cpp
@@ -228,11 +272,17 @@ set(PYPTO_SOURCES
     src/ir/transforms/op_conversion_registry.cpp
     src/ir/transforms/outline_incore_scopes_pass.cpp
     src/ir/transforms/outline_cluster_scopes_pass.cpp
+    src/ir/transforms/deduplicate_outlined_kernels_pass.cpp
     src/ir/transforms/outline_hierarchy_scopes_pass.cpp
     src/ir/transforms/outline_graph_scopes_pass.cpp
+    src/ir/transforms/expand_mixed_kernel/group_abi.cpp
     src/ir/transforms/expand_mixed_kernel_pass.cpp
     src/ir/transforms/lower_auto_vector_split_pass.cpp
     src/ir/transforms/split_vector_kernel_pass.cpp
+    src/ir/transforms/auto_tile_matmul_l0/analysis.cpp
+    src/ir/transforms/auto_tile_matmul_l0/common.cpp
+    src/ir/transforms/auto_tile_matmul_l0/pipeline_plan.cpp
+    src/ir/transforms/auto_tile_matmul_l0/storage_contracts.cpp
     src/ir/transforms/auto_tile_matmul_l0_pass.cpp
     src/ir/transforms/window_externalization/analysis.cpp
     src/ir/transforms/window_externalization/callee_rewrite.cpp
@@ -253,6 +303,9 @@ set(PYPTO_SOURCES
     src/ir/transforms/passes.cpp
     src/ir/transforms/resolve_backend_op_layouts_pass.cpp
     src/ir/transforms/python_printer.cpp
+    src/ir/transforms/python_printer_expr.cpp
+    src/ir/transforms/python_printer_stmt.cpp
+    src/ir/transforms/python_printer_type.cpp
     src/ir/transforms/simplify_pass.cpp
     src/ir/transforms/inject_gm_pipe_buffer_pass.cpp
     src/ir/transforms/unroll_loops_pass.cpp
@@ -260,8 +313,9 @@ set(PYPTO_SOURCES
     src/ir/transforms/lower_pipeline_loops_pass.cpp
     src/ir/transforms/lower_pipeline_to_slots_pass.cpp
     src/ir/transforms/canonicalize_io_order_pass.cpp
-    src/ir/transforms/structural_equal.cpp
-    src/ir/transforms/structural_hash.cpp
+    src/ir/transforms/structural_comparison.cpp
+    src/ir/transforms/utils/call_shape_binding.cpp
+    src/ir/transforms/utils/signature_symbols.cpp
     src/ir/transforms/utils/acc_init_builder.cpp
     src/ir/transforms/utils/narrow_loop_carry.cpp
     src/ir/transforms/utils/buffer_root_collector.cpp
@@ -278,8 +332,10 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/op_predicates.cpp
     src/ir/transforms/utils/parent_stmt_analysis.cpp
     src/ir/transforms/utils/pipeline_loop_utils.cpp
+    src/ir/transforms/utils/software_pipeline.cpp
     src/ir/transforms/utils/return_lineage_utils.cpp
     src/ir/transforms/utils/result_alias_utils.cpp
+    src/ir/transforms/utils/scalar_offset_facts.cpp
     src/ir/transforms/utils/scalar_output_hoist.cpp
     src/ir/transforms/utils/scope_outline_utils.cpp
     src/ir/transforms/utils/split_axis_utils.cpp
@@ -287,6 +343,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/utils/transform_utils.cpp
     src/ir/transforms/utils/wrapper_call_utils.cpp
     src/ir/transforms/utils/window_alias_utils.cpp
+    src/ir/transforms/utils/window_view_utils.cpp
     src/ir/transforms/visitor.cpp
 
     # IR - Verifier
@@ -302,9 +359,11 @@ set(PYPTO_SOURCES
     src/ir/verifier/verify_acc_store_phase.cpp
     src/ir/verifier/verify_no_scalar_kernel_return.cpp
     src/ir/verifier/warning_in_param_written.cpp
+    src/ir/verifier/verify_simt.cpp
     src/ir/verifier/verify_ssa_pass.cpp
     src/ir/verifier/verify_no_nested_call_pass.cpp
     src/ir/verifier/verify_no_nested_incore.cpp
+    src/ir/verifier/verify_reg_scope.cpp
     src/ir/verifier/verify_break_continue_pass.cpp
     src/ir/verifier/verify_inline_functions_eliminated.cpp
     src/ir/verifier/verify_use_after_def.cpp
@@ -314,6 +373,7 @@ set(PYPTO_SOURCES
     src/ir/verifier/verify_array_not_escaped.cpp
     src/ir/verifier/verify_inout_use.cpp
     src/ir/verifier/verify_return_params_explicit.cpp
+    src/ir/verifier/verify_hardware_loop_contract.cpp
     src/ir/verifier/verify_pipeline_loop_valid.cpp
     src/ir/verifier/verify_manual_deps_on_submit_only.cpp
     src/ir/verifier/verify_pipeline_resolved.cpp
@@ -346,11 +406,22 @@ set(PYPTO_SOURCES
     src/codegen/codegen_base.cpp
     src/codegen/orchestration/orchestration_analysis.cpp
     src/codegen/orchestration/orchestration_codegen.cpp
+    src/codegen/orchestration/orchestration_control_flow.cpp
+    src/codegen/orchestration/orchestration_stmt_codegen.cpp
+    src/codegen/orchestration/orchestration_task_deps.cpp
+    src/codegen/orchestration/orchestration_task_dispatch.cpp
+    src/codegen/orchestration/orchestration_tensor_codegen.cpp
     src/codegen/orchestration_op_registry.cpp
     src/codegen/pto/pto_codegen.cpp
+    src/codegen/pto/reg_codegen.cpp
+    src/codegen/pto/vf_codegen.cpp
+    src/codegen/pto/simt_codegen.cpp
     src/codegen/pto/pto_buffer_codegen.cpp
     src/codegen/pto/pto_control_flow_codegen.cpp
     src/codegen/pto/pto_scalar_expr_codegen.cpp
+    src/codegen/pto/pto_urma_codegen.cpp
+    src/codegen/pto/pto_scalar_floor_div_mod_plan.cpp
+    src/codegen/pto/pto_tensor_view_plan.cpp
     src/codegen/pto/pto_type_utils.cpp
     src/codegen/distributed/distributed_codegen.cpp
     src/codegen/distributed/distributed_op_registry.cpp
@@ -360,19 +431,31 @@ set(PYPTO_SOURCES
     src/codegen/array_op_codegen.cpp
 
     # Backend
-    src/backend/910B/backend_910b.cpp
-    src/backend/910B/backend_910b_handler.cpp
-    src/backend/910B/backend_910b_ops.cpp
+    src/backend/910/backend_910.cpp
+    src/backend/910/backend_910_handler.cpp
+    src/backend/910/backend_910_ops.cpp
     src/backend/950/backend_950.cpp
     src/backend/950/backend_950_handler.cpp
     src/backend/950/backend_950_ops.cpp
     src/backend/common/backend.cpp
     src/backend/common/backend_config.cpp
+    src/backend/common/backend_handler.cpp
     src/backend/common/backend_registry.cpp
+    src/backend/common/isa_macro_resources.cpp
+    src/backend/common/isa_macro_resources_validation.cpp
+    src/backend/common/isa_macro_resources_npu.cpp
+    src/backend/common/isa_macro_resources_comm.cpp
+    src/backend/common/isa_macro_resources_protocol.cpp
+    src/backend/common/buffer_conversion_recipes.cpp
+    src/backend/common/buffer_indexed_recipes.cpp
     src/backend/common/buffer_elementwise_recipes.cpp
+    src/backend/common/buffer_axis_recipes.cpp
+    src/backend/common/buffer_transpose_recipe.cpp
     src/backend/common/buffer_view_semantics.cpp
     src/backend/common/pto_ops_common.cpp
     src/backend/common/pto_ops_shared.cpp
+    src/backend/common/pto_ops_cast.cpp
+    src/backend/common/pto_ops_select.cpp
     src/backend/common/pto_ops_elementwise.cpp
     src/backend/common/pto_ops_datamove.cpp
     src/backend/common/pto_ops_memory.cpp
@@ -380,6 +463,8 @@ set(PYPTO_SOURCES
     src/backend/common/pto_ops_distributed.cpp
     src/backend/common/pto_ops_prefetch.cpp
     src/backend/common/soc.cpp
+    src/backend/common/sync_resources.cpp
+    src/sync/resource_catalog.cpp
 )
 
 # Include Python bindings

@@ -2,6 +2,11 @@
 
 Framework for organizing and executing IR transformation passes on Programs with property tracking, instrumentation, and strategy-based optimization pipelines.
 
+The initial scope-outlining stage runs `OutlineSimtScopes`, then
+`OutlineRegScopes`, before inlining, SSA conversion and mixed-kernel expansion.
+Both expose device helpers in the Program; VF helpers use synchronous calls
+and the existing parameter/return contracts.
+
 ## Overview
 
 | Component | Description |
@@ -50,6 +55,7 @@ Framework for organizing and executing IR transformation passes on Programs with
 | `OutParamNotShadowed` | Out/InOut params are not reassigned with tensor-creating ops |
 | `NoNestedInCore` | No nested InCore scopes (ScopeStmt inside ScopeStmt) |
 | `InOutUseValid` | No reads of InOut/Out-passed variables after the call (RFC #1026) |
+| `HardwareLoopContractValid` | Require policy is valid and only used with Sequential loops; qualification and artifact evidence are checked at codegen |
 | `PipelineLoopValid` | Bidirectional invariant: `ForStmt.kind_ == Pipeline` ⇔ has a `pipeline_stages` attr |
 | `PipelineResolved` | No `ForKind::Pipeline` survives; produced by CanonicalizeIOOrder |
 | `CallDirectionsResolved` | Every non-builtin Call has explicit `attrs['arg_directions']` |
@@ -58,12 +64,12 @@ Framework for organizing and executing IR transformation passes on Programs with
 | `OrchestrationReferencesResolved` | Every non-builtin Call inside a `FunctionType::Orchestration` function targets a Function in the surrounding Program |
 | `TensorViewCanonical` | TensorView canonicality verified (weak: empty stride ok; strict: requires materialization, RFC #1300 §2.2) |
 | `ArrayNotEscaped` | ArrayType never appears as a function parameter or return type |
-| `CommDomainScopesMaterialized` | Host_orch bodies wrapped in CommDomainScopeStmts, and `pld.tensor.window` result types carry `DistributedTensorType::window_buffer_` back-references |
+| `CommDomainScopesMaterialized` | Host_orch bodies wrapped in CommDomainScopeStmts, `pld.tensor.window` result types carry `DistributedTensorType::window_buffer_` back-references |
 | `DistTensorCtxMaterialized` | No `pld.system.get_comm_ctx` survives outside host orchestration; every chip-orchestration / device communication context is an explicit CommCtxType SSA value traceable to a parameter |
 | `RuntimeScopesMaterialized` | Orchestration functions carry explicit RuntimeScopeStmt nodes, so codegen emits no implicit `SIMPLER_SCOPE()` wrappers |
 | `AssignTypeSymmetry` | Every singly-defined Var has `structural_equal(var->GetType(), value->GetType())` on its defining AssignStmt (memref excluded as an allocation detail; a pre-SSA rebind has no single defining value) |
 | `ManualDepsOnSubmitOnly` | No plain cross-function Call carries `attrs["manual_dep_edges"]` — manual edges live in `Submit::deps_` |
-| `ReturnParamsExplicit` | InCore/Group/Spmd/Graph tensor returns reference function params by pointer identity (#1702, #2601) |
+| `ReturnParamsExplicit` | InCore/Group/Spmd/Graph/Orchestration tensor param-writeback returns reference function params by pointer identity; fresh outputs and scalar returns are exempt (#1702, #2601) |
 | `UnrollResolved` | No `ForKind::Unroll` survives; produced by UnrollLoops |
 | `AivSplitValid` | SplitAivScopeStmt regions are structurally valid: no cube compute or split-axis reduce inside a region, boundary ops only inside one |
 | `HardSyncallOccupancyValid` | Every hard (FFTS) `system.syncall` is launched at full occupancy — a partial or over launch deadlocks on device (507018) |
@@ -107,6 +113,9 @@ struct PassProperties {
 
 | Pass | Required | Produced | Invalidated |
 | ---- | -------- | -------- | ----------- |
+| LowerGraphForRuntime | — | — | InlineFunctionsEliminated |
+| OutlineSimtScopes | — | — | SSAForm |
+| OutlineRegScopes | — | — | SSAForm |
 | InlineFunctions | — | InlineFunctionsEliminated | — |
 | UnrollLoops | — | UnrollResolved | — |
 | CtrlFlowTransform | — | StructuredCtrlFlow | — |
@@ -118,6 +127,7 @@ struct PassProperties {
 | OutlineGraphScopes | SSAForm | SSAForm, GraphOutlined | — |
 | OutlineIncoreScopes | SSAForm | SSAForm, SplitIncoreOrch, AivSplitValid | — |
 | OutlineClusterScopes | SSAForm | SSAForm, ClusterOutlined | — |
+| DeduplicateOutlinedKernels | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, ClusterOutlined, NormalizedStmtStructure | — |
 | ConvertTensorToTileOps | SSAForm, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, IncoreTileOps, NormalizedStmtStructure, AivSplitValid | AivSplitValid |
 | OptimizeOrchTensors | SplitIncoreOrch, IncoreTileOps | SplitIncoreOrch, IncoreTileOps | — |
 | LowerCompositeOps | — | — | — |
@@ -139,7 +149,9 @@ struct PassProperties {
 | LowerPipelineLoops | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | — |
 | CanonicalizeIOOrder | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, PipelineResolved | — |
 | MaterializeTensorStrides | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, NormalizedStmtStructure, TensorViewCanonical | — |
-| InitMemRef | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred | HasMemRefs, NormalizedStmtStructure | SSAForm |
+| MaterializeSimtOutputs | SSAForm, TileMemoryInferred | SimtOutputsMaterialized | HasMemRefs, AllocatedMemoryAddr |
+| SpecializeSimtHelpers | SSAForm | SimtSpecialized | — |
+| InitMemRef | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, TileMemoryInferred, SimtOutputsMaterialized | HasMemRefs, NormalizedStmtStructure | SSAForm |
 | MaterializeSemanticAliases | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D, NormalizedStmtStructure | NormalizedStmtStructure | — |
 | MemoryReuse | SplitIncoreOrch, IncoreTileOps, HasMemRefs, TileOps2D, NormalizedStmtStructure | NormalizedStmtStructure | — |
 | VerifyTileStorage | — | TileStorageLegalized | — |
@@ -419,7 +431,7 @@ The members of that set — and of `GetStructuralProperties()` and `GetDefaultVe
 | pipeline input | TypeChecked, BreakContinueValid, NoRedundantBlocks, InOutUseValid, ManualDepsOnSubmitOnly, AtomicAddDtypeValid |
 | ConvertToSSA | SSAForm |
 | OutlineIncoreScopes | AivSplitValid |
-| ConvertTensorToTileOps | AivSplitValid *(re-verified — the pass invalidates it, see [11](11-convert_tensor_to_tile_ops.md))* |
+| ConvertTensorToTileOps | AivSplitValid *(re-verified — the pass invalidates it, see [12](13-convert_tensor_to_tile_ops.md))* |
 | InferTileMemorySpace | AivSplitValid *(re-verified)*, TileMemoryInferred, AccToGmStoreValid, AccCompactValid |
 | ExpandMixedKernel | MixedKernelExpanded, HardSyncallOccupancyValid, AccCompactValid *(re-verified)* |
 | NormalizeReturnOrder | ReturnParamsExplicit |
@@ -483,52 +495,60 @@ with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.A
 
 ### Strategy Notes
 
+The `Default` pipeline starts with
+[LowerGraphForRuntime](01-lower_graph_for_runtime.md). It prepares Graph bodies
+for `InlineFunctions` on TMR and preserves them for outlining and boundary
+legalization on HBG. The scope outliners for SIMT and registers run before
+`InlineFunctions`.
+
 The PTO-oriented tile stage of `Default` is:
 
-1. [`LowerCompositeOps`](13-lower_composite_ops.md)
-2. [`FlattenTileNdTo2D`](14-flatten_tile_nd_to_2d.md)
-3. [`BlockNzTensorViews`](15-block_nz_tensor_views.md)
-4. [`BlockMxScaleTensorViews`](16-block_mx_scale_tensor_views.md)
-5. [`LegalizeTileCast`](17-legalize_tile_cast.md) (expands `tile.cast` pairs the target ISA cannot emit as one `pto.tcvt`)
-6. [`AutoTileMatmulL0`](18-auto_tile_matmul_l0.md)
-7. [`CanonicalizeTileSlice`](19-canonicalize_tile_slice.md)
+1. [`LowerCompositeOps`](15-lower_composite_ops.md)
+2. [`FlattenTileNdTo2D`](16-flatten_tile_nd_to_2d.md)
+3. [`BlockNzTensorViews`](17-block_nz_tensor_views.md)
+4. [`LegalizeMxScaleTensorViews`](18-block_mx_scale_tensor_views.md)
+5. [`LegalizeTileCast`](19-legalize_tile_cast.md) (expands `tile.cast` pairs the target ISA cannot emit as one `pto.tcvt`)
+6. [`AutoTileMatmulL0`](20-auto_tile_matmul_l0.md)
+7. [`CanonicalizeTileSlice`](21-canonicalize_tile_slice.md)
 8. `InferTileMemorySpace`
-9. [`InsertMxScaleAddr`](21-insert_mx_scale_addr.md) (Ascend950 MX path; inserts internal scale-address bindings after memory spaces are resolved)
-10. [`ResolveBackendOpLayouts`](22-resolve_backend_op_layouts.md) (self-normalizes statement structure internally)
-11. [`LowerAutoVectorSplit`](23-lower_auto_vector_split.md) (live auto-split lowering path; converts AUTO `pl.split` mixed InCore functions into the explicit `split_aiv` form before ExpandMixedKernel)
+9. [`InsertMxScaleAddr`](23-insert_mx_scale_addr.md) (Ascend950 MX path; inserts internal scale-address bindings after memory spaces are resolved)
+10. [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) (self-normalizes statement structure internally)
+11. [`LowerAutoVectorSplit`](25-lower_auto_vector_split.md) (prepares explicit `split_aiv` boundaries before ExpandMixedKernel; preserves authored bodies and rejects mixed function-level AUTO splitting)
 12. `ExpandMixedKernel`
-13. [`InjectGMPipeBuffer`](25-inject_gm_pipe_buffer.md)
-14. [`SplitVectorKernel`](26-split_vector_kernel.md) (only stamps attrs for split_aiv functions + handles the no-split dual-AIV path)
-15. [`StampTfreeSplit`](27-stamp_tfree_split.md) (copies each cross-core tpop's split/pipe-id onto its matching tfree op)
+13. [`InjectGMPipeBuffer`](27-inject_gm_pipe_buffer.md)
+14. [`SplitVectorKernel`](28-split_vector_kernel.md) (only stamps attrs for split_aiv functions + handles the no-split dual-AIV path)
+15. [`StampTfreeSplit`](29-stamp_tfree_split.md) (copies each cross-core tpop's split/pipe-id onto its matching tfree op)
 16. `NormalizeReturnOrder`
-17. [`SkewCrossCorePipeline`](29-skew_cross_core_pipeline.md) (cross-core cube/vector software-pipeline skew; runs immediately before LowerPipelineLoops)
-18. [`LowerPipelineToSlots`](30-lower_pipeline_to_slots.md) (rotates an eligible `pl.pipeline` body through the slots of one allocation instead of replicating it; self-gated on `memory_planner=PTOAS`, and every loop it declines is left for `LowerPipelineLoops`)
-19. [`LowerPipelineLoops`](31-lower_pipeline_loops.md)
-20. [`CanonicalizeIOOrder`](32-canonicalize_io_order.md)
-21. [`MaterializeTensorStrides`](33-materialize_tensor_strides.md) — wired into the default pipeline starting from RFC #1300 P6
-22. `InitMemRef`
-23. [`MaterializeSemanticAliases`](35-materialize_semantic_aliases.md) (semantics-required must-alias: loop-carry / in-place; always runs)
-24. `MemoryReuse`
-25. `AllocateMemoryAddr`
-26. [`FoldNoOpReshape`](38-fold_no_op_reshape.md)
-27. [`FuseCreateAssembleToSlice`](39-fuse_create_assemble_to_slice.md)
-28. [`LowerL2TensorCollectives`](40-lower_l2_tensor_collectives.md) (distributed: a managed collective written in a CHIP orchestration body -> one local builtin AIV task; runs here so the emitted call gets its argument directions and TensorMap task edges derived like any kernel call)
-29. [`LegalizeSpmdLaunches`](41-legalize_spmd_launches.md)
-30. [`DeriveCallDirections`](42-derive_call_directions.md)
-31. [`AutoDeriveTaskDependencies`](43-auto_derive_task_dependencies.md) (compiler deps for runtime scopes; AUTO-scope analysis is opt-in)
-32. [`ExpandManualPhaseFence`](44-expand_manual_phase_fence.md) (manual-scope phase-fence TaskId dep compression)
-33. [`SynthesizeAllReduceSignals`](45-synthesize_allreduce_signals.md) (distributed: host allreduce optional signal -> explicit internal signal IR)
-34. [`MaterializeCommDomainScopes`](46-materialize_comm_domain_scopes.md) (distributed: WindowBuffer + CommDomainScopeStmt wrappers in each host_orch body; no-op for comm-less programs)
-35. [`LowerHostTensorCollectives`](47-lower_host_tensor_collectives.md) (host-level tensor collectives -> internal builtin chip dispatches)
-36. [`MaterializeDistTensorCtx`](48-materialize_dist_tensor_ctx.md) (explicit CommCtx params/args for DistributedTensor params)
-37. `Simplify`
-38. [`LegalizeGraphBoundary`](49-legalize_graph_boundary.md) (hoists values a Graph body derives from its boundary scalars to the call sites, and rejects the boundaries the host_build_graph runtime cannot record; no-op for programs with no Graph function)
-39. [`MaterializeRuntimeScopes`](50-materialize_runtime_scopes.md) (inserts AUTO RuntimeScopeStmt so orchestration codegen emits SIMPLER_SCOPE 1:1)
-40. [`ClassifyIterArgCarry`](51-classify_iter_arg_carry.md) (stamps each ForStmt iter_arg as trivial alias / rebind carry, and sizes manual-scope TaskId fence arrays)
-41. [`InsertCommFence`](52-insert_comm_fence.md) (inserts a whole-tensor system.cacheinvalid + GM system.fence between each publishing write and the pld.system.notify that releases it; runs after every statement-reordering pass so the inserted ops stay adjacent to their notify through codegen)
-42. [`MaterializeValidShapeSymbols`](53-materialize_valid_shape_symbols.md) (runs dead last; turns each device-kernel valid_shape symbol the kernel cannot bind into a leading Scalar[INDEX] param fed from the call site's actual valid extent)
+17. [`SkewCrossCorePipeline`](31-skew_cross_core_pipeline.md) (cross-core cube/vector software-pipeline skew; runs immediately before LowerPipelineLoops)
+18. [`LowerPipelineToSlots`](32-lower_pipeline_to_slots.md) (opt-in fixed-address single-level Vec software pipelining under PyPTO, or same-iteration rotation under PTOAS; declined loops retain unroll)
+19. [`LowerPipelineLoops`](33-lower_pipeline_loops.md)
+20. [`CanonicalizeIOOrder`](34-canonicalize_io_order.md)
+21. [`MaterializeTensorStrides`](35-materialize_tensor_strides.md) — wired into the default pipeline starting from RFC #1300 P6
+22. [`MaterializeSimtOutputs`](36-materialize_simt_outputs.md)
+23. [`SpecializeSimtHelpers`](37-specialize_simt_helpers.md)
+24. `InitMemRef`
+25. [`MaterializeSemanticAliases`](39-materialize_semantic_aliases.md) (semantics-required must-alias: loop-carry / in-place; always runs)
+26. `MemoryReuse`
+27. `AllocateMemoryAddr`
+28. [`FoldNoOpReshape`](42-fold_no_op_reshape.md)
+29. [`FuseCreateAssembleToSlice`](43-fuse_create_assemble_to_slice.md)
+30. [`LowerL2TensorCollectives`](44-lower_l2_tensor_collectives.md) (distributed: a managed collective written in a CHIP orchestration body -> one local builtin AIV task; runs here so the emitted call gets its argument directions and TensorMap task edges derived like any kernel call)
+31. [`LegalizeSpmdLaunches`](45-legalize_spmd_launches.md)
+32. [`DeriveCallDirections`](46-derive_call_directions.md)
+33. [`AutoDeriveTaskDependencies`](47-auto_derive_task_dependencies.md) (compiler deps for runtime scopes; AUTO-scope analysis is opt-in)
+34. [`ExpandManualPhaseFence`](48-expand_manual_phase_fence.md) (manual-scope phase-fence TaskId dep compression)
+35. [`SynthesizeAllReduceSignals`](49-synthesize_allreduce_signals.md) (distributed: host allreduce optional signal -> explicit internal signal IR)
+36. [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md) (distributed: WindowBuffer + CommDomainScopeStmt wrappers in each host_orch body; no-op for comm-less programs)
+37. [`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md) (host-level tensor collectives -> internal builtin chip dispatches)
+38. [`MaterializeDistTensorCtx`](52-materialize_dist_tensor_ctx.md) (explicit CommCtx params/args for DistributedTensor params)
+39. `Simplify`
+40. [`LegalizeGraphBoundary`](53-legalize_graph_boundary.md) (hoists values a Graph body derives from its boundary scalars to the call sites, and rejects the boundaries the host_build_graph runtime cannot record; no-op for programs with no Graph function)
+41. [`MaterializeRuntimeScopes`](54-materialize_runtime_scopes.md) (inserts AUTO RuntimeScopeStmt so orchestration codegen emits SIMPLER_SCOPE 1:1)
+42. [`ClassifyIterArgCarry`](55-classify_iter_arg_carry.md) (stamps each ForStmt iter_arg as trivial alias / rebind carry, and sizes manual-scope TaskId fence arrays)
+43. [`InsertCommFence`](56-insert_comm_fence.md) (inserts a whole-tensor system.cacheinvalid + GM system.fence between each publishing write and the pld.system.notify that releases it; runs after every statement-reordering pass so the inserted ops stay adjacent to their notify through codegen)
+44. [`MaterializeValidShapeSymbols`](57-materialize_valid_shape_symbols.md) (runs dead last; turns each device-kernel valid_shape symbol the kernel cannot bind into a leading Scalar[INDEX] param fed from the call site's actual valid extent)
 
-[`ResolveBackendOpLayouts`](22-resolve_backend_op_layouts.md) repairs
+[`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) repairs
 backend-constrained elementwise tile ops using registered layout metadata.
 For the current PTO row-major elementwise ops, it rewrites `[N, 1]` vector
 operands into `[1, N] row_major` `tile.reshape` operations at the
@@ -536,7 +556,7 @@ constrained use site, where row-major is inferred from the target shape.
 It then reshapes the result back to the original vector shape when
 needed.
 
-[`NormalizeReturnOrder`](28-normalize_return_order.md) reorders `ReturnStmt::value_` in InCore functions so that
+[`NormalizeReturnOrder`](30-normalize_return_order.md) reorders `ReturnStmt::value_` in InCore functions so that
 `return[i]` corresponds to the i-th `Out`/`InOut` parameter in declaration order,
 and updates `TupleGetItemExpr` indices at call sites accordingly. This lets
 orchestration codegen map tuple element indices to output parameters with a
@@ -556,7 +576,7 @@ so the call might have observable side effects. The DCE step recurses into
 `ForStmt`/`IfStmt`/`WhileStmt`/`ScopeStmt` bodies so nested dead scalars
 are cleaned up as well.
 
-With `enable_buffer_ir=True`, the final [LowerTileToBuffer](54-lower_tile_to_buffer.md)
+With `enable_buffer_ir=True`, the final [LowerTileToBuffer](58-lower_tile_to_buffer.md)
 pass runs after `MaterializeValidShapeSymbols` and replaces planned device Tile
 storage with verified explicit Buffer operations. This migration option must
 remain unchanged between constructing and running the pass manager.
@@ -602,3 +622,6 @@ print(p.get_produced_properties())   # {SSAForm}
 `LowerAutoVectorSplit` requires `AivSplitValid` and produces `AivSplitLoweredValid`.
 `ExpandMixedKernel` consumes retained/synthesized regions and the supported flat
 fallback, then invalidates the lowered property. Pass order is unchanged.
+
+The default Buffer rollout selects complete supported kernels before storage
+legalization; see [whole-kernel selection](58-lower_tile_to_buffer.md#default-whole-kernel-selection).

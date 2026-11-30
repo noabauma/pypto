@@ -21,6 +21,58 @@ float_type = ir.ScalarType(DataType.FP32)
 >
 > **Note:** `TASK_ID` is an opaque 64-bit handle (type code `0x50`) representing a runtime `TaskId`. It is **not** a numeric type — no arithmetic is defined on it. A `Scalar[TASK_ID]` value is produced by `pl.submit(...)` (the second tuple element it returns names the producer task) inside `with pl.manual_scope():` regions. The Python literal `None` is the "no producer yet" sentinel — it seeds a TaskId loop iter_arg and is accepted as a `deps=[None]` entry; in a TaskId position it lowers to the [`system.task_invalid`](05-operators.md#syncop-synchronization-operations) builtin → `TaskId::invalid()`. TaskId values are passed in the `deps=[tid1, tid2]` kwarg of `pl.submit(...)`. Codegen lowers `TASK_ID` to `TaskId`.
 
+### Register IR descriptors
+
+`RegType` inherits directly from `Type`. Its three kinds are `VecReg`, `MaskReg`,
+and `UReg`. For VecReg and MaskReg, the `RegType(shape, dtype, kind)` constructor
+takes a positive logical lane count independent of the physical vector width.
+`lanes` aliases that integer. `RegKind.VecReg` rejects `BOOL` and
+`RegKind.MaskReg` requires `BOOL`. Invalid shapes, unknown dtypes, and unknown
+kinds fail at construction or deserialization.
+
+`ir.RegType.ureg()` returns the descriptor for the opaque SSA state used by
+squeeze-store. Its kind is `RegKind.UReg`, and its `shape`, `lanes`, and `dtype`
+are `None` in Python. IR dumps spell the type `pl._dump.UReg`.
+
+```python
+vector = ir.RegType(64, DataType.FP32, ir.RegKind.VecReg)
+mask = ir.RegType(64, DataType.BOOL, ir.RegKind.MaskReg)
+ureg_type = ir.RegType.ureg()
+```
+
+The DSL uses `pl.Reg[64, pl.FP32]` for the default `VecReg` kind and
+`pl.Reg[64, pl.BOOL, pl.RegKind.MaskReg]` for `MaskReg`. These descriptors, the fieldless
+`ir.RegScopeStmt(name_hint, body, span, leading_comments=[], attrs=None)`, and
+`ir.ForStmt.hardware_loop_policy` are IR infrastructure. Direct construction,
+visitor/mutator traversal, structural comparison and binary serialization are
+supported. P0 register operations and `pl.reg_scope()` support validated DSL
+construction and text roundtrips; see [register operations](../language/06-register-operations.md).
+VF code generation remains reserved for PR3.
+
+`HardwareLoopPolicy.Auto` is the default for new loops and old serialized
+loops that omit the field. `Require` is persistent semantic metadata; it must
+never silently become Auto. Unknown serialized policy values fail. Hardware
+loop analysis and emission are not implemented by this infrastructure change.
+Simplify may remove proven zero-trip Sequential Require loops and return initial
+carried values; nonempty Require loops, including single-trip loops, are preserved.
+
+#### Squeeze-store state
+
+The public `squeeze_store_init/step/flush` operations expose the UReg state
+chain. `init` receives the destination Tile and element offset, then initializes
+the UReg state. The first possible write to Tile storage occurs at `step` or
+`flush`. Every operation names the destination Tile so memory effects and
+aliases remain visible; the frontend does not expose a pointer. A step consumes
+the current loop-carried UReg value and returns its successor;
+`pl.range(..., init_values=...)` carries it through sequential loops. It lowers
+to `!pto.align`, cannot cross a RegScope/function boundary or be duplicated, and
+must be flushed exactly once, including when no step ran or a loop was empty.
+The current AR-based lowering permits one live chain; closing it permits another
+in the same region. This is distinct from the hardware unalign-register limit.
+Compiler-generated linear renames, such as an
+eliminated zero-trip loop's result, consume the previous SSA name; reusing that
+name is rejected.
+
 ### Internal buffer types
 
 `BufferType` describes a mutable on-chip buffer in the final device IR. It
@@ -52,16 +104,19 @@ Expression values in `Call` and `Submit` attrs and kwargs follow the same
 rule at construction, including when attributes are attached with
 `ir.set_call_attrs`.
 
-These are initial buffer IR building blocks. Automatic tile-to-buffer lowering
-is not yet enabled; the public Tile DSL and default pipeline still use
-`TileType`. Direct PTO emission accepts explicitly constructed buffer programs
+The public Tile DSL uses `TileType`; default whole-kernel selection converts
+supported functions through [LowerTileToBuffer](../passes/58-lower_tile_to_buffer.md).
+Direct PTO emission also accepts explicitly constructed buffer programs
 with dense row-major Vec FP16/BF16/FP32/INT32 descriptors of rank one or two,
+and static positive-valid FP32 column-major `[R,1]` descriptors with `R` a multiple of eight,
+UINT8 predicate and UINT32 workspace descriptors for
+[cast/compare/select recipes](../passes/58-lower_tile_to_buffer.md),
 scalar parameters and control flow, and the buffer operations below. Ordinary GM
 parameters support dense ND rank-2 FP16/BF16/FP32/INT32 tensors with static
 physical shapes and more than one column. Arithmetic recipes impose their own
 narrower dtype contracts. Normalized Tensor returns alias those parameters;
 the native kernel still returns void. Buffer parameter ABI, native function
-results, dynamic or strided views, slots, helpers, and other physical layouts are not yet supported
+results, boxed subviews, mutable view metadata at allocation, slots, helpers, and other physical layouts are not yet supported
 and produce explicit errors. Buffer type dumps use native
 `pypto.ir.BufferType(...)` constructors; binary serialization preserves their
 complete descriptors. Reparsing complete buffer-program dumps through the
@@ -148,7 +203,7 @@ Address emission depends only on the allocation operand; the legacy
 operands remain in their lexical scope. No logical `TileType` or `MemRef` is
 reconstructed, and no implicit tile allocation pass runs on this path. The
 pipeline with `enable_buffer_ir=True` converts Tile IR before emission through
-[LowerTileToBuffer](../passes/54-lower_tile_to_buffer.md).
+[LowerTileToBuffer](../passes/58-lower_tile_to_buffer.md).
 
 Static storage views use ordinary SSA alias edges in the same Buffer stage:
 
@@ -158,19 +213,34 @@ Static storage views use ordinary SSA alias edges in the same Buffer stage:
 %tile = buffer.reshape(%bytes) : Buffer<[16, 32], FP32, Vec>
 ```
 
-`buffer.subview` currently accepts full-valid `UINT8[N,32]` source/result
-buffers and static `INDEX` offsets `(row, 0)`. Its window must fit within the
-source. `buffer.reshape` preserves the exact physical byte count and accepts
-static dense row-major rank-2 Vec FP16, BF16, FP32, INT16, INT32 and UINT8 descriptors, with physical
+`buffer.subview(source, (row, col)[, valid])` is a strided window of a dense
+row-major rank-2 Vec buffer: the result keeps the source's element type and row
+pitch, and its static shape must fit the source. Offsets are integer or `INDEX`
+scalars, constant or runtime; constant offsets are bounds-checked. The optional
+valid tuple states every result valid extent (constants for static descriptor
+dimensions) and is required when a result dimension is dynamic or its static
+valid extent is smaller than the physical shape. Constant valid operands must
+be positive and no larger than the corresponding window dimension; zero-valid
+windows are not supported. Full-width
+`UINT8[N,32]` byte windows of a storage root are the static special case. `buffer.reshape` preserves the exact physical byte count and accepts
+static dense row-major rank-2 Vec FP16, BF16, FP32, INT16, INT32, UINT8 and UINT32 descriptors, with physical
 rows aligned to 32 bytes. In Mat, Left, Right and Acc it only relabels one
 whole fractal window in the same space (for example NZ to ZN) with the same
 element type, byte count and static valid extents. Both operations declare `Alias(0)`, no data access, and
 source-metadata read. They neither allocate storage nor initialize data.
+FP32 column-vector reshapes preserve their physical `[R,1]` shape and column-major
+layout; only positive static valid rows may differ. They do not enable column-vector subviews.
 Every intermediate shape, dtype and valid extent is explicit in its result type.
 `buffer.set_validshape` cannot mutate these static view handles.
 
-`BufferIR` memoizes root identity, relative offset and byte extent for these
-views. Elementwise recipes, and copies involving views, check source/destination
+A runtime-offset window is only known to lie within its source window, so
+`BufferIR` uses that whole source range when proving disjointness, including
+through subsequent static subviews and reshapes. Equal conservative ranges
+do not prove exact aliasing.
+
+`BufferIR` memoizes root identity, relative offset, byte extent, inherited row
+pitch and offset certainty for these views. Subviews retain their parent's pitch;
+reshapes establish the result layout's pitch. Elementwise recipes, and copies involving views, check source/destination
 windows using relative offsets within one root or effective addresses across
 placed roots. Distinct addressless allocations are disjoint; distinct unproven
 incoming roots are not a disjointness proof. Same-root disjoint windows remain
@@ -236,10 +306,13 @@ non-parameter GM views, cache-policy/atomic kwargs, and other transfer layouts
 require later recipes and are rejected explicitly.
 
 The initial emitter accepts unsigned scalar values directly as allocation
-addresses, GM offsets, or valid extents, preserving their unsigned value when widening.
-Unsigned arithmetic and casts other than index-to-integer and same-width
-integer conversions require a future native recipe and are rejected before
-emission. For loops require an `INDEX` induction variable and `INDEX` or signed
+addresses, GM offsets, or valid extents. These operands follow the shared scalar
+conversion rules. A dynamic unsigned extent or offset is bridged to a signless
+integer and converted with `arith.index_castui`. Allocation addresses use `i64`;
+narrow unsigned addresses are zero-extended.
+Unsigned arithmetic and casts other than BOOL-to-integer, index-to-integer,
+and same-width integer conversions require a future native recipe and are rejected
+before emission. For loops require an `INDEX` induction variable and `INDEX` or signed
 integer bounds, with a provably positive constant step. Runtime-valued, zero,
 and negative steps are rejected before emission. These are emitter limits, not restrictions on the Buffer IR
 representation itself.
@@ -363,11 +436,15 @@ tensor_with_both = ir.TensorType([128, 256], DataType.FP16, memref=memref, tenso
 - `ND`: ND layout
 - `DN`: DN layout
 - `NZ`: NZ layout
+- `MX_A_ZZ` / `MX_B_NN`: packed A/B scale boxes for MX matmul
+- `MX_A_ND`: row-major A scales `[rows, K/32]`; a Mat load converts them to ZZ
+  during TLOAD, without Vec packing. Rows and row offsets need not be multiples
+  of 16; the scale-group dimension and offsets must use complete pairs.
 
 **TensorView fields:**
 
 - `stride`: stride for each dimension
-- `layout`: `TensorLayout.ND` / `DN` / `NZ` / `MX_A_ZZ` / `MX_B_NN`
+- `layout`: `TensorLayout.ND` / `DN` / `NZ` / `MX_A_ZZ` / `MX_B_NN` / `MX_A_ND`
 - `valid_shape`: optional valid-region dimensions (empty means use full shape)
 - `pad`: `PadValue.null` (default) / `zero` / `max` / `min` — padding mode used
   when loads/slices read outside the `valid_shape`. Peer of `TileView.pad`;
@@ -384,6 +461,29 @@ interpretation across passes / verifiers / codegen:
   independent description. ND and DN each have a packed canonical and a
   strided family (sub-views inheriting the parent's stride).
 
+In InCore code, `pl.tensor.view` accepts a window shape, parent-relative offsets,
+and positive sampling steps. For a packed BF16 tensor `x` of shape
+`[2000, 1024]`, this view selects columns 0, 2, ..., 1022 from rows 3 and 503:
+
+```python
+v = pl.tensor.view(x, [2, 512], offsets=[3, 0], steps=[500, 2])
+```
+
+The view shares the source allocation. Its origin is 6144 bytes from the base
+of `x`, and its element strides are `[512000, 2]`. For a nested window, each
+offset is measured in the immediate parent's coordinates. Creating the
+descriptor has no payload memory effect. Bounds that depend on device values
+must hold at execution time. When a shape, offset, step or valid extent comes from a
+memory read, assign the read to a scalar before constructing the view.
+If the source is a distributed tensor, the view retains its distributed type
+and its original window buffer. Scalar `tensor.read` and `tensor.write` use
+the view's physical strides. In the example above, index `[1, 1]` addresses
+`x[503, 2]`. Native tile DMA in `pl.load`, `pl.store`, and `pl.gather_row` requires a
+provable unit physical inner stride (last axis for ND, penultimate for DN).
+For `pl.gather_row(..., transpose=True)`, the transposed DN descriptor uses the
+source window's adjusted base and swaps its physical strides. Its inner axis
+is the source window's last axis.
+
 The packed canonical formulas (`BuildLogicalStridesFromLayout` in
 [`tensor_view_semantics.h`](../../../../include/pypto/ir/transforms/utils/tensor_view_semantics.h)):
 
@@ -391,7 +491,7 @@ The packed canonical formulas (`BuildLogicalStridesFromLayout` in
 | ------ | ---------------- |
 | `ND` | `stride[n-1] = 1; stride[k] = stride[k+1] * shape[k+1]` |
 | `DN` (`n ≥ 2`) | `stride[n-2] = 1`; `stride[n-1] = shape[n-2]`; `stride[n-3] = shape[n-2] * shape[n-1]`; outer dims row-major |
-| `NZ` | row-major over the *blocked* rank-5 shape `[B, C/c0, R/16, 16, c0]` — see [BlockNzTensorViews](../passes/15-block_nz_tensor_views.md) |
+| `NZ` | row-major over the *blocked* rank-5 shape `[B, C/c0, R/16, 16, c0]` — see [BlockNzTensorViews](../passes/17-block_nz_tensor_views.md) |
 
 **Two ways to spell the same canonical TensorView**:
 
@@ -400,7 +500,7 @@ The packed canonical formulas (`BuildLogicalStridesFromLayout` in
   canonical for the carried layout.
 - **Explicit** — every dimension's stride is spelled out.
 
-The [`MaterializeTensorStrides`](../passes/33-materialize_tensor_strides.md)
+The [`MaterializeTensorStrides`](../passes/35-materialize_tensor_strides.md)
 pass rewrites every implicit form to its explicit packed canonical so
 codegen sees a single contract. The `TensorViewCanonical` `IRProperty` +
 verifier enforces this:
@@ -600,6 +700,7 @@ must also provide the tile memory space as a separate `pl.Mem.*` argument.
 | Value | Description |
 | ----- | ----------- |
 | `DDR` | Main memory (off-chip) |
+| `Scaling` | Packed 64-bit Fixpipe controls. See [C2V Fixpipe](../passes/26-expand_mixed_kernel.md#c2v-fixpipe-contract). |
 | `Vec` | Vector/unified buffer (on-chip) |
 | `Mat` | Matrix/L1 buffer |
 | `Left` | Left matrix operand buffer |

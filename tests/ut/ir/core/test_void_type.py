@@ -9,6 +9,8 @@
 
 """Void calls execute as statements and never stand in for SSA values."""
 
+from typing import Any
+
 import pytest
 from pypto import DataType, ir
 
@@ -109,7 +111,7 @@ def test_call_metadata_rejects_void_expressions(constructor, key, explicit_span,
 def test_call_metadata_accepts_value_expressions_and_plain_metadata(constructor, result_type, span):
     """Value metadata stays valid even for a call with no result, including after serialization."""
     var = ir.Var("task", ir.ScalarType(DataType.INDEX), span)
-    metadata = {
+    metadata: dict[str, Any] = {
         "core_num": ir.Add(var, ir.ConstInt(1, DataType.INDEX, span), DataType.INDEX, span),
         "predicate": ir.ConstBool(True, span),
         "custom_expr": ir.Call(ir.Op("test.unknown"), [], span),
@@ -231,13 +233,14 @@ def _submit_with_metadata(field: str, metadata: dict[str, object], span: ir.Span
 
 
 @pytest.mark.parametrize("field", ["attrs", "kwargs"])
-@pytest.mark.parametrize("key", ["device", "core_num", "custom_expr"])
+@pytest.mark.parametrize("key", ["worker", "device", "core_num", "custom_expr"])
 @pytest.mark.parametrize("explicit_span", [False, True])
 def test_submit_metadata_rejects_void_at_construction(field, key, explicit_span, void_call):
     """Reject void metadata at Submit construction, before conversion to a Call view."""
     span = ir.Span("submit_test.py", 2, 1) if explicit_span else ir.Span.unknown()
     context = "Submit attribute" if field == "attrs" else "Submit keyword argument"
-    with pytest.raises(ValueError, match=f"{context} '{key}'.*VoidType") as error:
+    canonical_key = "worker" if field == "attrs" and key == "device" else key
+    with pytest.raises(ValueError, match=f"{context} '{canonical_key}'.*VoidType") as error:
         _submit_with_metadata(field, {key: void_call}, span)
     assert ("submit_test.py" if explicit_span else "void_test.py") in str(error.value)
 
@@ -246,7 +249,7 @@ def test_submit_metadata_rejects_void_at_construction(field, key, explicit_span,
 def test_submit_value_metadata_round_trips(field, span):
     """Value expressions and plain metadata remain valid on a task launch."""
     device = ir.Var("device", ir.ScalarType(DataType.INDEX), span)
-    metadata = {
+    metadata: dict[str, Any] = {
         "device": device,
         "core_num": ir.Add(device, ir.ConstInt(1, DataType.INDEX, span), DataType.INDEX, span),
         "custom_expr": ir.Call(ir.Op("test.unknown"), [], span),

@@ -12,9 +12,9 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_TENSOR_VIEW_SEMANTICS_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_TENSOR_VIEW_SEMANTICS_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -29,6 +29,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir::tensor_view_semantics {
@@ -135,20 +136,9 @@ inline void CheckNzLogicalRank(size_t rank, const char* what, const Span& span =
 
 /// Number of elements in one NZ C0 line (32 bytes) for ``dtype``.
 ///
-/// Derived from the *bit* width, not ``GetByte()``. ``GetByte()`` is
-/// ``ceil(bits/8)``, so every sub-byte dtype (INT4 / UINT4 / FP4 / HF4 / BOOL)
-/// reports 1 and would yield ``c0 = 32`` instead of the 64 elements that
-/// actually fit in a 32-byte C0 line — silently mis-blocking the tensor and
-/// accepting misaligned extents (e.g. FP4 ``C = 544`` passes ``% 32`` but is
-/// not a multiple of 64).
-///
-/// Sub-byte dtypes are rejected for now. This is a **PyPTO milestone-1 scope
-/// limit, not a hardware or pto-isa one**: pto-isa's NZ machinery does handle
-/// FP4 (``tload_common.hpp`` carries explicit ``caps::IsFP4`` branches through
-/// the NZ paths and asserts ``staticShape[4] == C0_SIZE_BYTE / sizeof(DType)``).
-/// Supporting it here means validating the packed-nibble addressing end to end,
-/// which milestone 1 does not attempt. The bit-based formula above is already
-/// the correct one to build on when it does.
+/// Derived from the bit width; sub-byte INT4, UINT4, HF4, and BOOL have no
+/// supported NZ addressing contract here. Both packed FP4 x2 formats use
+/// eight-bit byte carriers, so one C0 line contains 32 carrier elements.
 inline int64_t NzC0Elems(DataType dtype) {
   const auto bits = static_cast<int64_t>(dtype.GetBit());
   CHECK(bits >= 8) << "NZ layout does not support the sub-byte dtype '" << dtype.ToString() << "' (" << bits
@@ -310,202 +300,10 @@ inline std::vector<ExprPtr> BlockNzShape(const std::vector<ExprPtr>& shape, Data
   return blocked;
 }
 
-/// How an index expression is bound, supplied by the pass that owns the
-/// enclosing function.
-///
-/// A slice offset reaches ``BlockNzOffsets`` as the SSA name it was bound to
-/// (``n0__ssa_v0``), never as the arithmetic that produced it, so without these
-/// facts the only provable offset is a literal constant. Both callbacks are
-/// optional: a default-constructed ``NzOffsetFacts`` proves nothing beyond
-/// constant folding.
-struct NzOffsetFacts {
-  /// The expression an SSA ``Var`` was assigned, or nullptr when unknown.
-  std::function<ExprPtr(const VarPtr&)> definition;
-  /// The ``(start, step)`` of the loop that binds a ``Var`` as its loop
-  /// variable, or ``{nullptr, nullptr}`` when it is not one. Every value the
-  /// variable takes is ``start + i * step``, so the proofs below recurse into
-  /// both — which is what lets a symbolic start, such as a strided loop that
-  /// begins at the block index, carry its facts into the loop. A loop variable
-  /// has no exact structural quotient (nothing in the IR names its trip
-  /// count), so these properties are the only thing that licenses dividing it.
-  std::function<std::pair<ExprPtr, ExprPtr>(const VarPtr&)> loop_range;
-  /// Whether a ``Var`` is bound to an operator whose result cannot be negative
-  /// (the SPMD block index). That is an *operator* fact, which is why the owning
-  /// pass supplies it rather than this header deciding it structurally.
-  std::function<bool(const VarPtr&)> is_non_negative;
-};
-
-/// Node-visit allowance for one ``IsProvableMultipleOf`` walk.
-///
-/// The walk follows SSA definitions, so a diamond-shaped def chain
-/// (``x = y + y``) can be re-entered exponentially. Bounding the visits keeps
-/// the proof O(1) per offset — and the pass O(N) — and exhausting the budget
-/// degrades to a refusal, never to a wrong answer.
-constexpr int kNzDivideStepBudget = 256;
-
-/// Whether every runtime value of ``expr`` is a multiple of ``divisor``.
-///
-/// This only *proves* the property; it deliberately does not build the
-/// quotient. Re-associating the offset arithmetic to divide it symbolically —
-/// rewriting ``nb * 256`` into ``nb * 16`` — is unsound, because IR arithmetic
-/// wraps at its declared width while the rewritten form does not:
-///
-///     x : INT32 = 1 << 24
-///     (x * 256) / 16   ==  0            // x * 256 wraps to 0 in i32
-///     x * (256 / 16)   ==  268435456    // re-associated: no wrap, wrong answer
-///
-/// Widening is not the culprit and matching the original width does not help:
-/// with ``a * b = q * 2^W + r``, the original yields ``r / d`` while any
-/// re-association yields ``r / d + q * 2^(W - log2 d)``. Callers therefore
-/// divide the *result* of the original expression (``FloorDiv(expr, divisor)``),
-/// which evaluates the offset exactly as written and only then divides.
-///
-/// The proof itself survives wraparound because every divisor here is a power
-/// of two and therefore divides ``2^W``: reducing a multiple of ``d`` modulo
-/// ``2^W`` leaves a multiple of ``d``. ``INTERNAL_CHECK`` pins that precondition
-/// rather than leaving it implicit.
-inline bool IsProvableMultipleOf(const ExprPtr& expr, int64_t divisor, const NzOffsetFacts& facts,
-                                 int* budget) {
-  INTERNAL_CHECK(divisor > 0 && (divisor & (divisor - 1)) == 0)
-      << "Internal error: NZ divisibility proofs require a power-of-two divisor (it must divide the "
-         "wraparound modulus to survive fixed-width overflow), got "
-      << divisor;
-  if (!expr || --*budget < 0) return false;
-
-  if (auto const_expr = As<ConstInt>(expr)) return const_expr->value_ % divisor == 0;
-
-  // One divisible factor makes the whole product divisible.
-  if (auto mul = As<Mul>(expr)) {
-    return IsProvableMultipleOf(mul->left_, divisor, facts, budget) ||
-           IsProvableMultipleOf(mul->right_, divisor, facts, budget);
-  }
-
-  if (auto add = As<Add>(expr)) {
-    return IsProvableMultipleOf(add->left_, divisor, facts, budget) &&
-           IsProvableMultipleOf(add->right_, divisor, facts, budget);
-  }
-
-  if (auto sub = As<Sub>(expr)) {
-    return IsProvableMultipleOf(sub->left_, divisor, facts, budget) &&
-           IsProvableMultipleOf(sub->right_, divisor, facts, budget);
-  }
-
-  // Either operand is the result, so both have to qualify. This is how a
-  // ragged last tile names its width -- ``min(extent - o0, TILE)``.
-  if (auto min_expr = As<Min>(expr)) {
-    return IsProvableMultipleOf(min_expr->left_, divisor, facts, budget) &&
-           IsProvableMultipleOf(min_expr->right_, divisor, facts, budget);
-  }
-  if (auto max_expr = As<Max>(expr)) {
-    return IsProvableMultipleOf(max_expr->left_, divisor, facts, budget) &&
-           IsProvableMultipleOf(max_expr->right_, divisor, facts, budget);
-  }
-
-  // ``As<Var>`` deliberately excludes ``IterArg`` (see ir-kind-traits): an
-  // IterArg's value changes every iteration, so neither its initial value nor
-  // any binding recorded for it proves anything about the value this use sees.
-  if (auto var = As<Var>(expr)) {
-    if (facts.loop_range) {
-      auto [start, step] = facts.loop_range(var);
-      if (start && step && IsProvableMultipleOf(start, divisor, facts, budget) &&
-          IsProvableMultipleOf(step, divisor, facts, budget)) {
-        return true;
-      }
-    }
-    if (facts.definition) {
-      if (auto def = facts.definition(var)) {
-        return IsProvableMultipleOf(def, divisor, facts, budget);
-      }
-    }
-  }
-
-  return false;
-}
-
-/// Whether every runtime value of ``expr`` is non-negative.
-///
-/// Divisibility alone does not make a blocked coordinate safe. ``n0 = -16`` is
-/// a perfectly good multiple of 16, and ``FloorDiv(n0, 16)`` is ``-1``; codegen
-/// then clamps a negative ``pto.partition_view`` offset to 0 rather than
-/// failing, so the load silently reads fractal 0 instead of reporting anything.
-/// That is the same silent-wrong-data shape #2543 fixed for row indices. A
-/// literal ``-16`` is already rejected by the constant path, so without this a
-/// negative offset would be caught inline and waved through once bound to a
-/// name.
-///
-/// ``Sub`` is deliberately absent: ``a - b`` is negative whenever ``b > a``,
-/// and nothing here bounds either side. A difference is therefore refused, even
-/// though its divisibility is provable.
-inline bool IsProvableNonNegative(const ExprPtr& expr, const NzOffsetFacts& facts, int* budget) {
-  if (!expr || --*budget < 0) return false;
-
-  if (auto const_expr = As<ConstInt>(expr)) return const_expr->value_ >= 0;
-
-  // Both operands non-negative implies the product and the sum are too. The
-  // converse cases (two negatives multiplying to a positive) are not worth
-  // proving: refusing them costs nothing real.
-  if (auto mul = As<Mul>(expr)) {
-    return IsProvableNonNegative(mul->left_, facts, budget) &&
-           IsProvableNonNegative(mul->right_, facts, budget);
-  }
-
-  if (auto add = As<Add>(expr)) {
-    return IsProvableNonNegative(add->left_, facts, budget) &&
-           IsProvableNonNegative(add->right_, facts, budget);
-  }
-
-  // A remainder of a non-negative dividend by a positive divisor is itself
-  // non-negative. This is what a split-K block index reaches for --
-  // ``(block % OK) * K_SLICE`` names the K half.
-  //
-  // The dividend has to be proven too, rather than resting on the name:
-  // ``FloorMod`` lowers to ``arith.remsi`` (``pto_scalar_expr_codegen.cpp``),
-  // which truncates toward zero, so a negative dividend yields a negative
-  // remainder -- and a negative partition offset is clamped to 0 rather than
-  // caught, which is the silent wrong read this whole proof exists to prevent.
-  if (auto mod = As<FloorMod>(expr)) {
-    auto divisor = As<ConstInt>(mod->right_);
-    return divisor && divisor->value_ > 0 && IsProvableNonNegative(mod->left_, facts, budget);
-  }
-
-  // A quotient keeps the sign of the dividend when the divisor is positive, so
-  // the companion ``block // OK`` of that same split is non-negative too.
-  if (auto div = As<FloorDiv>(expr)) {
-    auto divisor = As<ConstInt>(div->right_);
-    return divisor && divisor->value_ > 0 && IsProvableNonNegative(div->left_, facts, budget);
-  }
-
-  // A minimum is at least as small as either operand, so both must be
-  // non-negative; a maximum is at least as large, so one is enough.
-  if (auto min_expr = As<Min>(expr)) {
-    return IsProvableNonNegative(min_expr->left_, facts, budget) &&
-           IsProvableNonNegative(min_expr->right_, facts, budget);
-  }
-  if (auto max_expr = As<Max>(expr)) {
-    return IsProvableNonNegative(max_expr->left_, facts, budget) ||
-           IsProvableNonNegative(max_expr->right_, facts, budget);
-  }
-
-  if (auto var = As<Var>(expr)) {
-    if (facts.is_non_negative && facts.is_non_negative(var)) return true;
-    // ``start + i * step`` only stays at or above ``start`` while the step does
-    // not walk downwards, so both have to be non-negative.
-    if (facts.loop_range) {
-      auto [start, step] = facts.loop_range(var);
-      if (start && step && IsProvableNonNegative(start, facts, budget) &&
-          IsProvableNonNegative(step, facts, budget)) {
-        return true;
-      }
-    }
-    if (facts.definition) {
-      if (auto def = facts.definition(var)) {
-        return IsProvableNonNegative(def, facts, budget);
-      }
-    }
-  }
-
-  return false;
-}
+using NzOffsetFacts = scalar_offset_facts::ScalarOffsetFacts;
+constexpr int kNzDivideStepBudget = scalar_offset_facts::kScalarOffsetProofStepBudget;
+using scalar_offset_facts::IsProvableMultipleOf;
+using scalar_offset_facts::IsProvableNonNegative;
 
 /// Block a ``tile.load``'s ``valid_shape`` into NZ coordinates.
 ///
@@ -645,6 +443,32 @@ inline bool IsBlockedMxShape(const std::vector<ExprPtr>& shape) {
          fractal_cols->value_ == tile_view_semantics::kMXSFractalCols;
 }
 
+/// PTOAS v0.74 accepts logical MX views; their layout tag owns physical packing.
+/// ZZ/NN retain static fractal alignment. ND activation scales are already
+/// row-major GM data: rows may be dynamic and need no 16-row alignment, while
+/// the contiguous group axis still consists of complete scale pairs.
+inline bool IsLogicalMxShape(const std::vector<ExprPtr>& shape, TensorLayout layout) {
+  if (shape.size() != 2 || !IsMxTensorLayout(layout)) return false;
+  if (layout == TensorLayout::MX_A_ND) {
+    auto rows = As<ConstInt>(shape[0]);
+    auto groups = As<ConstInt>(shape[1]);
+    return (!rows || rows->value_ > 0) && groups && groups->value_ > 0 &&
+           groups->value_ % tile_view_semantics::kMXSFractalCols == 0;
+  }
+  const bool is_a = layout == TensorLayout::MX_A_ZZ;
+  auto block = As<ConstInt>(shape[is_a ? 0 : 1]);
+  auto group = As<ConstInt>(shape[is_a ? 1 : 0]);
+  return block && group && block->value_ > 0 && group->value_ > 0 &&
+         block->value_ % tile_view_semantics::kMXSFractalRows == 0 &&
+         group->value_ % tile_view_semantics::kMXSFractalCols == 0;
+}
+
+/// Accept the default logical form or legacy blocked ZZ/NN views. MX_A_ND
+/// always retains its rank-2 row-major ABI, including in the legacy pass.
+inline bool IsCanonicalMxShape(const std::vector<ExprPtr>& shape, TensorLayout layout) {
+  return IsLogicalMxShape(shape, layout) || (layout != TensorLayout::MX_A_ND && IsBlockedMxShape(shape));
+}
+
 /// Build packed canonical strides for the given (shape, layout).
 ///
 /// Definitions (per RFC #1300 §2.3, amended for NZ / MX):
@@ -658,9 +482,9 @@ inline bool IsBlockedMxShape(const std::vector<ExprPtr>& shape) {
 ///        ordinary row-major and match pto-isa's ``BaseShape2D<..., NZ>``
 ///        exactly. Callers must block the shape first — ``CheckNzViewIsBlocked``
 ///        enforces that invariant downstream.
-///   MX : row-major over the blocked rank-5 shape. Logical rank-2 MX strides
-///        are not physical GM addressing; callers must block first, and
-///        ``IsBlockedMxShape`` enforces that invariant downstream.
+///   MX : logical rank-2 row-major strides for PTOAS-owned packing, or physical
+///        row-major strides for the explicit legacy rank-5 blocking pass.
+///        MX_A_ND already matches row-major GM data and always remains rank 2.
 ///
 /// Throws ``pypto::ValueError`` for DN layout with rank < 2.
 inline std::vector<ExprPtr> BuildLogicalStridesFromLayout(const std::vector<ExprPtr>& shape,
@@ -770,12 +594,12 @@ inline std::optional<bool> StaticGreaterEqual(const ExprPtr& lhs, const ExprPtr&
 
 /// Verify (shape, stride, layout) is canonical per RFC #1300 §2.2:
 ///   - rank consistency
-///   - innermost-stride constant 1 at the layout-specific axis
+///   - non-overlapping storage axes for ND/DN, including sampled inner axes
+///   - packed innermost stride for blocked layouts
 ///   - strided-family inequality (when statically decidable)
 ///
 /// ``relaxed_symbolic`` (default true): when an inequality cannot be statically
-/// decided due to symbolic dims, accept the relaxed form (only the innermost
-/// stride structural equality is enforced). When false, symbolic cases that
+/// decided due to symbolic dims, accept the relaxed form. When false, symbolic cases that
 /// cannot prove the inequality are flagged.
 inline CanonicalCheckResult CheckCanonicalView(const std::vector<ExprPtr>& shape,
                                                const std::vector<ExprPtr>& stride, TensorLayout layout,
@@ -797,59 +621,66 @@ inline CanonicalCheckResult CheckCanonicalView(const std::vector<ExprPtr>& shape
 
   size_t n = shape.size();
 
-  // Blocked NZ is row-major over its rank-5 shape, so it shares the ND
-  // canonical form. ``CheckNzViewIsBlocked`` separately enforces that an NZ
-  // view has actually been blocked; this only checks the stride structure.
-  if (layout == TensorLayout::ND || layout == TensorLayout::NZ || IsMxTensorLayout(layout)) {
-    if (!detail::IsConstOne(stride[n - 1])) {
-      return {false, TensorLayoutToString(layout) + " layout requires innermost stride to be ConstInt(1)"};
-    }
-    // Outer-dim strided family: stride[k] >= stride[k+1] * shape[k+1].
-    // Statically decidable cases enforce; symbolic cases pass under relaxed_symbolic.
-    for (int k = static_cast<int>(n) - 2; k >= 0; --k) {
-      auto packed = MakeIndexMul(stride[k + 1], shape[k + 1]);
-      auto cmp = detail::StaticGreaterEqual(stride[k], packed);
-      if (cmp.has_value() && !*cmp) {
-        std::ostringstream oss;
-        oss << TensorLayoutToString(layout) << " stride[" << k << "] is smaller than packed stride["
-            << (k + 1) << "] * shape[" << (k + 1) << "]";
-        return {false, oss.str()};
+  if (layout == TensorLayout::ND || layout == TensorLayout::DN) {
+    if (layout == TensorLayout::DN && n < 2) return {false, "DN layout requires rank >= 2"};
+    // The distance between adjacent outer slices must cover the span of the
+    // inner axes, including holes from sampling. For example a 5-wide row
+    // sampled at columns 0, 2, 4 spans 5 elements, not 3 * 2.
+    const bool empty = std::any_of(shape.begin(), shape.end(), [](const ExprPtr& dim) {
+      auto value = As<ConstInt>(dim);
+      return value && value->value_ == 0;
+    });
+    std::optional<int64_t> span = 1;
+    for (size_t i = n; i-- > 0;) {
+      const size_t axis = layout == TensorLayout::DN && i >= n - 2 ? (i == n - 1 ? n - 2 : n - 1) : i;
+      auto pitch = As<ConstInt>(stride[axis]);
+      auto extent = As<ConstInt>(shape[axis]);
+      if ((!pitch || !span) && !relaxed_symbolic) {
+        return {false, TensorLayoutToString(layout) + " stride relation is symbolic"};
       }
-      if (!cmp.has_value() && !relaxed_symbolic) {
-        return {false, TensorLayoutToString(layout) +
-                           " outer-dim stride relation is symbolic and cannot be statically verified"};
+      if (pitch && (pitch->value_ < 0 || (pitch->value_ == 0 && !empty))) {
+        return {false, "ordinary tensor view strides must be positive for a nonempty shape"};
+      }
+      if (pitch && span && pitch->value_ < *span) {
+        return {false, TensorLayoutToString(layout) + " stride is smaller than the inner storage span"};
+      }
+      if (!extent || !pitch || !span) {
+        span.reset();
+      } else if (extent->value_ == 0) {
+        span = 0;
+      } else {
+        int64_t delta;
+        int64_t next_span;
+        if (extent->value_ < 0 || __builtin_mul_overflow(extent->value_ - 1, pitch->value_, &delta) ||
+            __builtin_add_overflow(*span, delta, &next_span)) {
+          return {false, "tensor view storage span overflows index range"};
+        }
+        span = next_span;
       }
     }
     return {true, ""};
   }
 
-  // layout == DN
-  if (n < 2) {
-    return {false, "DN layout requires rank >= 2"};
+  // Blocked NZ is row-major over its rank-5 shape, so it shares the ND
+  // canonical form. ``CheckNzViewIsBlocked`` separately enforces that an NZ
+  // view has actually been blocked; this only checks the stride structure.
+  if (!detail::IsConstOne(stride[n - 1])) {
+    return {false, TensorLayoutToString(layout) + " layout requires innermost stride to be ConstInt(1)"};
   }
-  if (!detail::IsConstOne(stride[n - 2])) {
-    return {false, "DN layout requires stride[-2] to be ConstInt(1)"};
-  }
-  // Trailing stride: stride[-1] >= shape[-2].
-  auto trailing_cmp = detail::StaticGreaterEqual(stride[n - 1], shape[n - 2]);
-  if (trailing_cmp.has_value() && !*trailing_cmp) {
-    return {false, "DN stride[-1] is smaller than shape[-2]"};
-  }
-  if (!trailing_cmp.has_value() && !relaxed_symbolic) {
-    return {false, "DN trailing-stride relation is symbolic and cannot be statically verified"};
-  }
-  // Outer-dim relation: stride[k] >= stride[k+1] * shape[k+1] for k <= n-3.
-  for (int k = static_cast<int>(n) - 3; k >= 0; --k) {
+  // Outer-dim strided family: stride[k] >= stride[k+1] * shape[k+1].
+  // Statically decidable cases enforce; symbolic cases pass under relaxed_symbolic.
+  for (int k = static_cast<int>(n) - 2; k >= 0; --k) {
     auto packed = MakeIndexMul(stride[k + 1], shape[k + 1]);
     auto cmp = detail::StaticGreaterEqual(stride[k], packed);
     if (cmp.has_value() && !*cmp) {
       std::ostringstream oss;
-      oss << "DN stride[" << k << "] is smaller than packed stride[" << (k + 1) << "] * shape[" << (k + 1)
-          << "]";
+      oss << TensorLayoutToString(layout) << " stride[" << k << "] is smaller than packed stride[" << (k + 1)
+          << "] * shape[" << (k + 1) << "]";
       return {false, oss.str()};
     }
     if (!cmp.has_value() && !relaxed_symbolic) {
-      return {false, "DN outer-dim stride relation is symbolic and cannot be statically verified"};
+      return {false, TensorLayoutToString(layout) +
+                         " outer-dim stride relation is symbolic and cannot be statically verified"};
     }
   }
   return {true, ""};

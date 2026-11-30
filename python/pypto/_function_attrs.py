@@ -20,6 +20,9 @@ disagree, so a key added or renamed on one side cannot silently drift from the
 other.
 """
 
+# Immutable whole-kernel selection, retained through storage and lowering (bool).
+BUFFER_IR_SELECTED_ATTR = "buffer_ir_selected"
+
 # AIV kernel running on BOTH vector sub-lanes of a mixed kernel (bool).
 DUAL_AIV_DISPATCH_ATTR = "dual_aiv_dispatch"
 
@@ -33,6 +36,18 @@ SPLIT_AIV_ATTR = "split_aiv"
 # (see pto_backend).
 EXTERNAL_SOURCE_ATTR = "external_source"
 
+# Ordered parameter references returned by a declaration-only external kernel.
+EXTERNAL_RETURN_PARAMS_ATTR = "external_return_params"
+
+# Required binary admission and completion policy for native callbacks.
+EXTERNAL_BINARY_POLICY_ATTR = "external_binary_policy"
+
+EXTERNAL_RUNTIME_ATTR = "external_runtime"
+
+# Bridge-generated host checker definition and symbol; see function.h.
+EXTERNAL_PREFLIGHT_SOURCE_ATTR = "external_preflight_source"
+EXTERNAL_PREFLIGHT_SYMBOL_ATTR = "external_preflight_symbol"
+
 # Package-resource handle (":pypto.runtime.builtins.collectives.<op>") naming the
 # builtin template package that supplies a compiler-synthesized kernel's C++
 # source (str). Written by LowerL2TensorCollectives on the AIV function it
@@ -44,15 +59,28 @@ BUILTIN_TEMPLATE_DIR_ATTR = "builtin_template_dir"
 # ``BUILTIN_TEMPLATE_DIR_ATTR`` (str), e.g. "dtype_cpp=float,ctx_arg_index=5".
 BUILTIN_TEMPLATE_VARS_ATTR = "builtin_template_vars"
 
+# Every tensor argument of a dispatch to this kernel must be a contiguous
+# row-major view at runtime (bool). Written by LowerL2TensorCollectives on the
+# managed CHIP/L2 collective kernel; orchestration codegen checks each argument's
+# runtime ``is_contiguous`` flag before the submit.
+REQUIRE_CONTIGUOUS_OPERANDS_ATTR = "require_contiguous_operands"
+
 # Opt-out of automatic ``RuntimeScopeStmt`` materialization (bool). Absent means
 # True, so only the opt-out (False) is ever stored.
 AUTO_SCOPE_ATTR = "auto_scope"
 
 __all__ = [
     "AUTO_SCOPE_ATTR",
+    "BUFFER_IR_SELECTED_ATTR",
     "BUILTIN_TEMPLATE_DIR_ATTR",
     "BUILTIN_TEMPLATE_VARS_ATTR",
     "DUAL_AIV_DISPATCH_ATTR",
+    "EXTERNAL_BINARY_POLICY_ATTR",
+    "EXTERNAL_PREFLIGHT_SOURCE_ATTR",
+    "EXTERNAL_PREFLIGHT_SYMBOL_ATTR",
+    "EXTERNAL_RETURN_PARAMS_ATTR",
+    "EXTERNAL_RUNTIME_ATTR",
     "EXTERNAL_SOURCE_ATTR",
+    "REQUIRE_CONTIGUOUS_OPERANDS_ATTR",
     "SPLIT_AIV_ATTR",
 ]

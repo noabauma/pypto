@@ -49,8 +49,9 @@ the owner check below runs on every L2 conversion.
 """
 
 import weakref
+from collections.abc import Sequence
 from functools import cache
-from typing import Any
+from typing import Any, cast
 
 _PYPTO_OWNER_REF_ATTR = "_pypto_tensor_owner_ref"
 
@@ -101,7 +102,7 @@ def _validates_liveness_at_submit(worker: Any) -> bool:
 
 def _require_device_tensor_owner(worker: Any, arg: Any) -> None:
     """Require *arg* to be a live DeviceTensor owned by *worker*'s PyPTO wrapper."""
-    worker_dict = getattr(worker, "__dict__", None)
+    worker_dict: dict[str, Any] | None = getattr(worker, "__dict__", None)
     owner_ref = worker_dict.get(_PYPTO_OWNER_REF_ATTR) if isinstance(worker_dict, dict) else None
     if not isinstance(owner_ref, weakref.ReferenceType):
         raise TypeError(
@@ -109,7 +110,7 @@ def _require_device_tensor_owner(worker: Any, arg: Any) -> None:
             "Worker cannot prove that the retained Buffer is live. Dispatch through the same "
             "PyPTO Worker that allocated the tensor."
         )
-    owner = owner_ref()
+    owner = cast(Any, owner_ref())
     if owner is None:
         raise ValueError("DeviceTensor's owning PyPTO Worker no longer exists.")
     if getattr(owner, "_tensor_arg_worker", None) is not worker:
@@ -138,7 +139,7 @@ def _modules() -> tuple[Any, Any, Any]:
     Returns:
         ``(task_interface, device_tensor, torch_interop)`` module objects.
     """
-    from simpler_setup import torch_interop  # pyright: ignore[reportMissingImports]  # noqa: PLC0415
+    from simpler_setup import torch_interop  # noqa: PLC0415
 
     from . import device_tensor, task_interface  # noqa: PLC0415
 
@@ -160,7 +161,8 @@ def make_tensor_arg(worker: Any, arg: Any) -> Any:
               whose retained ``Buffer`` yields an address-free wire ``Tensor``
               (memory is caller-managed). The descriptor is built once per
               handle and reused.
-            - simpler ``Tensor``: returned as-is (already device-side).
+            - simpler ``Tensor``: returned as-is, preserving its HOST or DEVICE
+              address space. The caller retains its backing through completion.
 
     Returns:
         A simpler ``Tensor`` ready to add to ``TaskArgs``.
@@ -187,7 +189,37 @@ def make_tensor_arg(worker: Any, arg: Any) -> Any:
             dtype = task_interface.torch_dtype_to_datatype(arg.dtype)
         except KeyError as e:
             raise ValueError(f"Unsupported DeviceTensor dtype: {arg.dtype}") from e
-        wire = arg.buffer.tensor(shapes=arg.shape, dtype=dtype)
+        wire = (
+            arg.buffer.tensor(shapes=arg.shape, dtype=dtype, byte_offset=arg.byte_offset)
+            if arg.byte_offset
+            else arg.buffer.tensor(shapes=arg.shape, dtype=dtype)
+        )
         object.__setattr__(arg, _WIRE_TENSOR_ATTR, wire)
         return wire
     return torch_interop.make_tensor_arg(worker, arg)
+
+
+def check_window_capacity(*, name: str, shapes: Sequence[int], element_bytes: int, slot_nbytes: int) -> None:
+    """Validate a dense window view when its declaration executes on the host.
+
+    Args:
+        name: Backing window slot name for diagnostics.
+        shapes: Window dimensions in elements.
+        element_bytes: Size of one element in bytes.
+        slot_nbytes: Logical allocation size, excluding alignment padding.
+
+    Raises:
+        ValueError: A dimension is non-positive or the view exceeds the slot.
+    """
+    # Python integers cannot overflow when symbolic dimensions become concrete.
+    elements = 1
+    for dim in shapes:
+        if int(dim) <= 0:
+            raise ValueError(f"window view '{name}' has a non-positive dimension: {int(dim)}")
+        elements *= int(dim)
+    nbytes = elements * int(element_bytes)
+    slot_bytes = int(slot_nbytes)
+    if nbytes > slot_bytes:
+        raise ValueError(
+            f"window view '{name}' of {nbytes} bytes exceeds its backing window slot of {slot_bytes} bytes"
+        )

@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import Callable
 from enum import Enum, unique
+from pathlib import Path
 
 from pypto.compile_profiling import CompileProfiler
 from pypto.pypto_core import ir as core_ir
@@ -80,6 +81,20 @@ def _format_warnings(
             out.append(f"{dump_filename}: warning: {d.message} [{d.rule_name}]")
 
     return "\n".join(out) + "\n" if out else ""
+
+
+def _write_ir_dump(program: core_ir.Program, path: str, prefix: str, explicit_layout: bool) -> str:
+    """Keep readable dumps and lossless Buffer companions together."""
+    content = python_print(program, prefix=prefix, explicit_layout=explicit_layout)
+    Path(path).write_text(content if content.endswith("\n") else content + "\n")
+    binary_path = Path(path).with_suffix(".msgpack")
+    if any(function.ir_stage == core_ir.FunctionIRStage.Buffer for function in program.functions.values()):
+        # Buffer Python text is diagnostic, not executable DSL. Reuse the same
+        # binary boundary as the roundtrip instrument for numerical replay.
+        binary_path.write_bytes(core_ir.serialize(program))
+    else:
+        binary_path.unlink(missing_ok=True)
+    return content
 
 
 PassFactory = Callable[[], passes.Pass]
@@ -152,8 +167,11 @@ class PassManager:
         if strategy != OptimizationStrategy.Default:
             raise ValueError(f"Unsupported optimization strategy: {strategy!r}")
         tensor_prefix_passes: tuple[PassFactory, ...] = (
+            passes.lower_graph_for_runtime,
+            passes.outline_simt_scopes,
+            passes.outline_reg_scopes,
             # Eliminate FunctionType.Inline functions by splicing their bodies at
-            # every call site. Runs FIRST so no downstream pass observes Inline
+            # every call site after SIMT region semantics are made explicit. No later pass observes Inline
             # functions or Calls to them.
             passes.inline_functions,
             passes.unroll_loops,
@@ -171,6 +189,7 @@ class PassManager:
             passes.outline_graph_scopes,
             passes.outline_incore_scopes,
             passes.outline_cluster_scopes,
+            passes.deduplicate_outlined_kernels,
             passes.convert_tensor_to_tile_ops,
             passes.optimize_orch_tensors,
         )
@@ -185,10 +204,9 @@ class PassManager:
             # its ND2NZ window collapse for NZ sources so the logical window is
             # still intact here.
             passes.block_nz_tensor_views,
-            # Physicalize logical MX_A_ZZ / MX_B_NN scale tensors and their
-            # tile.load windows into A5's packed rank-5 SFractal form. This is
-            # independent from NZ blocking and owns its own offset proofs.
-            passes.block_mx_scale_tensor_views,
+            # PTOAS v0.74 packs logical MX views. Keep alignment/offset proofs
+            # in IR, but leave tensor shapes and windows in logical rank-2 form.
+            passes.legalize_mx_scale_tensor_views,
             # Expand non-native tile.cast (src,dst) pairs into shortest native
             # cast chains (e.g. A5 INT32→FP16 → INT32→FP32→FP16) before
             # AutoTileMatmulL0 may FIXPIPE-fold already-native f32→bf16/f16.
@@ -198,12 +216,9 @@ class PassManager:
             passes.infer_tile_memory_space,
             passes.insert_mx_scale_addr,
             passes.resolve_backend_op_layouts,
-            # RFC #1300: convert AUTO pl.split mixed InCore functions into the explicit
-            # split_aiv form (aiv_shard/aic_gather + halved vector sub-region) so
-            # ExpandMixedKernel folds them into split-stamped tpush/tpop uniformly. This
-            # is the live auto-split lowering path; after it runs every split function
-            # reaches SplitVectorKernel already split_aiv-marked, so SplitVectorKernel
-            # only stamps attrs. Runs immediately before ExpandMixedKernel.
+            # Preserve explicit AIV regions and localize boundary valid extents.
+            # This compatibility-named pass rejects mixed function-level AUTO
+            # splitting; compute shapes and addresses are authored per lane.
             passes.lower_auto_vector_split,
             passes.expand_mixed_kernel,
             passes.inject_gm_pipe_buffer,
@@ -218,14 +233,16 @@ class PassManager:
             # LowerPipelineToSlots multi-buffers what it can via MemRef slots (one
             # body, one N-slot allocation) and demotes those loops; every loop it
             # declines stays ForKind.Pipeline for LowerPipelineLoops to replicate.
-            # It is self-gated on memory_planner=PTOAS, so the default path is
-            # unchanged — hence both passes run, rather than one replacing the other.
+            # Explicit software pipelining is opt-in under PYPTO; PTOAS retains
+            # its same-iteration slot rotation. The default PYPTO path is unchanged.
             passes.lower_pipeline_to_slots,
             passes.lower_pipeline_loops,
             passes.canonicalize_io_order,
             # MaterializeTensorStrides fills empty stride slots on every
             # TensorView with packed canonical strides (RFC #1300 §2.4).
             passes.materialize_tensor_strides,
+            passes.materialize_simt_outputs,
+            passes.specialize_simt_helpers,
             passes.init_mem_ref,
             # MaterializeSemanticAliases forces loop-carried / in-place buffers to
             # share one MemRef (semantics-required aliasing). It always runs; only
@@ -233,7 +250,7 @@ class PassManager:
             # lifetime reuse.
             passes.materialize_semantic_aliases,
             # MemoryReuse coalesces independent tile buffers by lifetime; on
-            # Ascend910B split-AIV it also avoids the load + tpop_from_aic in-place
+            # Ascend910 split-AIV it also avoids the load + tpop_from_aic in-place
             # hazard so a separate legalisation pass is no longer needed.
             passes.memory_reuse,
             passes.allocate_memory_addr,
@@ -357,14 +374,13 @@ class PassManager:
         ctx = passes.PassContext.current()
         # The construction-time planner fixes the pass list: DSA_RP drops
         # MemoryReuse, while PTOAS drops MemoryReuse + AllocateMemoryAddr.
-        # Planner-gated pass behaviour
-        # (AutoTileMatmulL0's dbC=2) reads the planner again at execution time, so
-        # run_passes re-asserts the run-time planner still matches this one — otherwise a
-        # PassManager built outside PTOAS but run inside a PTOAS context would keep
-        # MemoryReuse yet still select dbC=2, coalescing the two co-live L0C accumulators
-        # into one shrunk single-buffer tile (see _check_planner_consistency).
+        # Storage planning and lowering read the planner at execution time, so
+        # run_passes requires it to match the planner that selected this recipe.
+        # Otherwise, the pass list could retain legacy planning passes while
+        # execution requests a different allocation route. AutoTile also uses
+        # the active planner to retain automatic dbC only for PTOAS.
         self._construction_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
-        self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else False
+        self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
         skipped_mem_planning_passes: tuple[str, ...]
         if self._construction_planner == passes.MemoryPlanner.PTOAS:
             skipped_mem_planning_passes = ("MemoryReuse", "AllocateMemoryAddr")
@@ -381,16 +397,28 @@ class PassManager:
             strategy,
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
         )
+        phase_properties = passes.IRPropertySet()
+        phase_properties.insert(passes.IRProperty.AccStorePhaseValid)
         for pass_factory in pass_factories:
             pass_obj = pass_factory()
+            if self._construction_buffer_ir and pass_obj.get_name() == "MaterializeSemanticAliases":
+                self._pipeline.add_pass(passes.select_buffer_ir_functions())
             if self._construction_buffer_ir and pass_obj.get_name() == "AllocateMemoryAddr":
                 self._pipeline.add_pass(passes.verify_tile_storage())
             if pass_obj.get_name() in skipped_mem_planning_passes:
                 continue
             self._pipeline.add_pass(pass_obj)
+            if pass_obj.get_name() == "MaterializeSemanticAliases":
+                # Inline verifies exact Final/store pairing. Canonical MemRefs
+                # now let the same verifier guard old aliases and loop storage
+                # without reimplementing storage provenance before legalization.
+                self._pipeline.add_pass(passes.run_verifier(phase_properties))
             if self._construction_buffer_ir and pass_obj.get_name() == "AllocateMemoryAddr":
                 self._pipeline.add_pass(passes.verify_tile_storage(allocated=True))
 
+        # Subsequent storage rewrites may retarget MemRef windows. Recheck the
+        # final TileIR, including PTOAS paths that skip address allocation.
+        self._pipeline.add_pass(passes.run_verifier(phase_properties))
         if self._construction_buffer_ir:
             self._pipeline.add_pass(passes.lower_tile_to_buffer())
 
@@ -408,9 +436,8 @@ class PassManager:
         """Reject memory-planner or Buffer IR mode changes after construction.
 
         The pass list is fixed at construction: DSA_RP drops ``MemoryReuse`` and
-        PTOAS also drops ``AllocateMemoryAddr``. Planner-gated pass behaviour,
-        including ``AutoTileMatmulL0``'s dbC=2 selection, reads
-        ``GetMemoryPlanner()`` at execution time. Constructing under one planner
+        PTOAS also drops ``AllocateMemoryAddr``. Storage planning and lowering
+        read ``GetMemoryPlanner()`` at execution time. Constructing under one planner
         and running under another would therefore combine the wrong pass list
         with the chosen lowering. ``compile()`` builds and runs under one
         context, so this guard only catches direct PassManager misuse. The Buffer
@@ -418,7 +445,7 @@ class PassManager:
         """
         ctx = passes.PassContext.current()
         run_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
-        run_buffer_ir = ctx.get_enable_buffer_ir() if ctx else False
+        run_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
         if run_buffer_ir != self._construction_buffer_ir:
             raise RuntimeError(
                 "PassManager enable_buffer_ir changed after construction. Build and run the "
@@ -470,7 +497,7 @@ class PassManager:
         if output_dir is None:
             raise ValueError("output_dir is required when dumping IR")
 
-        if not isinstance(input_ir, core_ir.Program):
+        if not isinstance(input_ir, core_ir.Program):  # type: ignore[reportUnnecessaryIsInstance]  # defensive; the annotation is the contract
             raise ValueError("dump_ir mode only supports Program input")
 
         os.makedirs(output_dir, exist_ok=True)
@@ -481,11 +508,7 @@ class PassManager:
 
         # Save frontend IR
         frontend_path = os.path.join(output_dir, "00_frontend.py")
-        with open(frontend_path, "w") as f:
-            content = python_print(input_ir, prefix=prefix, explicit_layout=explicit_layout)
-            f.write(content)
-            if not content.endswith("\n"):
-                f.write("\n")
+        _write_ir_dump(input_ir, frontend_path, prefix, explicit_layout)
 
         # Use instrument for IR dumping -- verification handled by C++ pipeline.
         # Snapshot the pipeline-derived names for stable callback indexing during
@@ -520,11 +543,7 @@ class PassManager:
 
             # Dump IR
             dump_path = os.path.join(output_dir, f"{stem}.py")
-            with open(dump_path, "w") as f:
-                content = python_print(program, prefix=prefix, explicit_layout=explicit_layout)
-                f.write(content)
-                if not content.endswith("\n"):
-                    f.write("\n")
+            content = _write_ir_dump(program, dump_path, prefix, explicit_layout)
 
             # Dump per-pass warnings alongside the IR
             if not effective_checks.empty():
@@ -562,15 +581,15 @@ class PassManager:
         # so callers' diagnostic intent isn't reset.
         outer_instruments = list(ctx.get_instruments()) if ctx else []
         level = ctx.get_verification_level() if ctx else passes.get_default_verification_level()
-        # Propagate the outer memory planner AND the legacy-PYPTO dbC=2 opt-in: a nested
-        # PassContext otherwise resets them to the binding defaults, which silently
-        # disables planner-gated pass behaviour (AutoTileMatmulL0's dbC=2 tile
-        # selection reads GetMemoryPlanner() + GetEnablePyptoL0cDoubleBuffer()
-        # *during* pass execution) whenever the pipeline dumps IR.
+        # Preserve the caller's planner and legacy compatibility flag in the
+        # nested dump context. The planner must match the fixed pass list, and
+        # dumping IR must not reset caller-visible context state. The flag no
+        # longer enables automatic dbC, but remains stored and forwarded.
         mplan = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         dbc_flag = ctx.get_enable_pypto_l0c_double_buffer() if ctx else False
         runtime = ctx.get_runtime() if ctx else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
-        buffer_ir = ctx.get_enable_buffer_ir() if ctx else False
+        buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
+        software_pipeline = ctx.get_enable_software_pipeline() if ctx else False
         outer_phase = ctx.get_diagnostic_phase() if ctx else passes.get_default_diagnostic_phase()
         if outer_phase == passes.DiagnosticPhase.POST_PASS:
             inner_phase = passes.DiagnosticPhase.PRE_PIPELINE
@@ -586,6 +605,7 @@ class PassManager:
             dbc_flag,
             runtime,
             buffer_ir,
+            software_pipeline,
         ):
             try:
                 return self._pipeline.run(input_ir)
@@ -617,13 +637,14 @@ class PassManager:
         ctx = passes.PassContext.current()
         outer_instruments = list(ctx.get_instruments()) if ctx else []
         level = ctx.get_verification_level() if ctx else passes.get_default_verification_level()
-        # Propagate the outer memory planner, the legacy-PYPTO dbC=2 opt-in and the
-        # runtime ABI (see run_passes) so profiling doesn't silently reset them and
-        # disable planner- or runtime-gated behaviour.
+        # Preserve the planner, runtime ABI, and stored legacy compatibility
+        # flag just as the dump path does. Profiling must not change planning
+        # or reset context state; the flag no longer enables automatic dbC.
         mplan = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         dbc_flag = ctx.get_enable_pypto_l0c_double_buffer() if ctx else False
         runtime = ctx.get_runtime() if ctx else passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
-        buffer_ir = ctx.get_enable_buffer_ir() if ctx else False
+        buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
+        software_pipeline = ctx.get_enable_software_pipeline() if ctx else False
         dphase = ctx.get_diagnostic_phase() if ctx else passes.get_default_diagnostic_phase()
         if ctx:
             disabled = ctx.get_disabled_diagnostics()
@@ -640,6 +661,7 @@ class PassManager:
             dbc_flag,
             runtime,
             buffer_ir,
+            software_pipeline,
         ):
             try:
                 return self._pipeline.run(input_ir)

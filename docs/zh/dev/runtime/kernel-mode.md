@@ -1,11 +1,289 @@
-# Kernel mode 集成基础
+# Torch eager kernel 执行
 
-内部 torch 适配器为后续 kernel executor 描述借用的 NPU 参数，不新增公开 kernel
-执行入口。已有 JIT、编译 program 和 Worker 调用保持当前行为。
+直接调用 `@pl.jit` 函数时，必须先完成 `pypto.torch.init()`，随后在当前 Torch NPU
+stream 上执行 eager kernel。显式 `op.compile()` 保留 program 语义。两条路径共用
+specialization、编译、产物存储及下述参数契约。
+
+## 公共签名与 L2 ABI
+
+`ParamInfo` 是 program 执行、Torch 实参校验、注册元数据和 assembly 共用的不可变
+参数快照。shape 固化为 tuple，JSON 保留数组。共享 helper 校验名称唯一性和外部返回
+别名；索引对应包含 Scalar 的完整参数列表，允许重复。L2 参数池容量单独在单芯片边界
+检查，不限制分布式元数据。
+
+不再保留独立 kernel ABI descriptor 或 SDK 字段。编译身份复用 `ArtifactKey` 和
+`ToolchainIdentity`，包含请求的 PROGRAM 或 KERNEL 契约。参数 dtype/layout 序列化
+保持共享；IR 构造和 pass 负责参数合法性，调用适配器负责 Scalar 范围和借用存储校验。
+
+## 公共编译产物
+
+内部 `CompiledArtifact` 持有单芯片目录、平台、`ArtifactMetadata` 和延迟 callable 加载。
+`CompiledProgram` 通过组合保留 live IR、路径兼容、program 返回式分配和 runner。
+参数名称、输出分配位置和返回数量从公共 metadata 派生，不在包装层重复保存。
+目标属性使用产物的有效平台，包括恢复时显式指定的目标覆盖。
+多 orchestration 的子入口共用该产物，父对象保留入口选择；分布式执行保留现有包装层。
+公共编译器只写入一次 sidecar，包装结果时不再重写；直接从 live IR 构造的兼容路径
+仍会创建 sidecar。
+
+公开 `ir.compile()` 与内部 `_compile_artifact(contract=KERNEL)` 通过 `_compile_to_files()`
+共用 passes/codegen；该步骤仅返回 lowered IR 和构建信息，不创建执行包装对象。
+`_compile_artifact()` 只接受单芯片单入口，始终返回 `CompiledArtifact`。
+公开 `compile()` 负责单程序、多入口和分布式包装，以及无法提取规范 lowered 签名时
+的 program 兼容回退。
+公开 `compile()` 显式请求 PROGRAM，直接 JIT 调用请求 KERNEL。公共缓存 key、manifest
+能力及恢复消费者均携带该契约，防止复用不兼容的产物。不新增公开 `compile_kernel()`。`contract` 选择 PROGRAM/KERNEL
+调用规则，`execution_mode` 独立选择目标平台的 SIM/ONBOARD。
+kernel 要求单芯片、单入口、显式提供 Out/InOut buffer，
+且 Tensor 返回必须别名到外部参数。现有 C++ 返回血缘分析从原始 IR 生成有序别名，
+允许重复。该契约检查外部入口签名，不增加独立的内部写入及别名扫描；内部 submit
+仍可省略由 runtime 分配的 Out 参数。lowering 后核对外部参数 ABI：数量、顺序、
+名称、方向、dtype 和 storage。
+外部参数名称去除 SSA 版本后缀。
+HBG Host Tensor 数据读写被拒绝，设备 submit predicate 保留原语义；program 编译
+仍支持原有分配及 Host 控制流程。
+
+metadata 区分逻辑调用签名 `params` 与 assembly 签名 `lowered_params`，均使用
+`ParamInfo`。PROGRAM 参数绑定和输出分配使用 lowering 前的原始 `params`，
+从产物恢复以及选择多 orchestration 子入口时也保持这一行为；`lowered_params`
+为驻留张量和 packed FP4 参数校验提供预期的 NZ shape：将输入的逻辑 shape 转为
+blocked 表示，再与编译器生成的五维 shape 比较。运行时 NZ blocking 根据 IR dtype
+的位宽计算 C0，因此当前 Torch 版本缺少对应 dtype 映射时也能校验；此时驻留 carrier
+的存储位宽必须与 IR dtype 一致。普通编译输入和已经 lowering 的编译
+输入使用同一比较方式，无需 shape 阶段标记或修改 sidecar 格式。静态 NZ shape 只要
+转换后的 blocked shape 一致，就具有兼容的存储表示，允许逻辑 rank 或前导维度的
+拆分方式不同。动态 NZ 仍要求逻辑三维，因为入口代码从第一维读取 batch。
+旧的直接包装方式及缺少独立 lowered 签名的 schema 1/2 sidecar，在 metadata 边界
+将非五维 NZ shape 转为 blocked 表示；五维 shape 保留原有的 blocked 约定。
+schema 3 中仅支持 PROGRAM、没有返回别名分析且 `params` 与 `lowered_params` 完全相同
+的旧直接包装 sidecar，也使用相同的归一化处理。
+旧产物中的逻辑五维存在歧义，需要重新编译。Torch interop 按逻辑 shape 校验。
+NZ lowering 按元素单位验证无 padding 的 blocked 表示，dtype 不变，因此字节数一致。
+动态 NZ 支持逻辑 `[B, R, C]` 的 batch 维度；blocked shape 不作为 Torch 的逻辑 shape。
+
+`compiled_meta.json` schema 3 保存两种签名、返回数量、别名、平台/backend 和已验证
+执行能力。生产者仅声明本次请求的能力，不自动声明双模式兼容。schema 1/2 旧 program
+metadata 仅按 PROGRAM 恢复，不推断 kernel 契约。kernel 必需字段缺失、索引非法或
+能力不一致时要求重编译。`from_dir()` 仅读取 metadata，不加载 native。
+
+`ArtifactRuntime` 仍是唯一缓存晋级/加载实现。单芯片恢复先创建 `CompiledArtifact`，
+PROGRAM 消费者再加执行包装，内部 KERNEL 消费者直接获取产物。manifest、构建锁、
+prebuilt 校验和阶段晋级完全复用。加载串行化并在 assembly 成功后发布状态，不初始化、
+注册或执行 Worker。缓存晋级保持源路径身份稳定，运行输出位于不可变缓存外；注册
+handle、stream、输入 Tensor 和运行资源不进入公共产物。
+
+program 提交构造无地址的 `TaskArgs`，由 Simpler 解析为 `ChipStorageTaskArgs`。
+Torch adapter 通过公开 Worker 接口提交 `TaskArgs`，使用 `Buffer.wrap`
+和 Simpler Tensor 视图描述借用的设备存储。Scalar 的值和类型通过公开 `TaskArgs`
+typed scalar 接口传入，由 Simpler 完成 ABI 编码。
+`ScalarArgument` 仅保留校验后的值和 dtype，不执行编码。
+
+Runtime 能力检查在显式 Torch kernel 初始化时执行。生命周期层支持 Worker 初始化和
+callable 注册及 eager 提交；公开算子注册和 DFX 窗口留待后续迁移。
+
+KERNEL orchestration callable 的 signature 在 tensor direction 后追加 SCALAR 项，
+使 Simpler 能校验两个参数池的数量。PROGRAM 与 per-core 依赖 signature 仍保持仅含
+tensor 的约定。
+
+## 进程初始化与生命周期
+
+内部 `runtime/kernel` 包按资源归属组织：
+
+- `session.py`：配置、runtime 能力检查和借用上下文会话（`_BorrowedWorkerSession`），
+  将公开 `simpler.Worker` 的生命周期操作绑定到 Torch context。
+- `context.py`：进程状态、并发注册复用和 pending ticket 清理。
+- `owner.py`：生命周期 owner 线程。
+- `callable.py`：共享 artifact 身份及绑定上下文的注册记录。
+- `pending.py`：原生提交准备及单次调用的资源保留。
+- `arguments.py`：会话拥有的 storage 注册及单次 TaskArgs 租用。
+
+session 是生命周期适配层，不是独立执行引擎。Simpler 负责 callable 注册和执行，
+进程管理器负责调用准入和缓存。
+
+`pypto.torch.init()` 显式借用当前 torch_npu 设备上下文，支持 onboard `a2a3` 的
+`tensormap_and_ringbuffer` 和 `host_build_graph`。显式 `device` 必须匹配当前设备，
+初始化不会切换设备。graph capture 在占用进程模式前抛出 `NotImplementedError`。
+共享 `CallConfig.validate()` 在 preflight 中检查 native ring-size 约束。
+配置错误、能力缺失和 runtime 身份不匹配也在 preflight 阶段拒绝；内部异常保持原类型。
+
+配置包含 AICPU 线程数、swimlane/dep-gen、输出目录、ring task-window/heap/dep-pool
+及可选 `workspace_budget_bytes`。ring 标量广播到四个 scope-depth ring。诊断配置
+要求输出目录，本阶段只保留配置，公开 DFX 窗口后续实现。workspace budget 遵循公开
+Worker 的最小 1024 字节要求，不包含借用的 Tensor 存储。
+
+`runtime/` 子模块记录当前 checkout 使用的 Simpler 版本。实际 native binding 的身份由
+`check_runtime_pin` 检查，包括身份缺失和显式跳过规则。能力检查要求公开 borrowed init、
+caller-stream prepare、Buffer/TaskArgs、PreparedSubmission 和 `flush_diagnostics` 接口；
+不查询旧 kernel supported bit 或私有 slot。接口检查和 UT 不构成设备执行正确性验证。
+
+进程管理器持有一个 Worker 和非零 context-generation token，状态包括 UNINITIALIZED、
+INITIALIZING、READY、FAILED、CLOSING、CLOSED。同配置初始化幂等，冲突及递归初始化
+拒绝，并发初始化共享结果。native 初始化失败保留 Worker 和模式以便清理；关闭后不允许
+切换到 program。program 模式在 runner 执行前（包括 DFX dependency-capture 子进程）
+及直接初始化 Worker 时占用，导入、编译和 metadata 加载
+均不占用模式。一次性分布式执行在将 host Tensor 转换为共享内存或清理已有 dispatch
+诊断文件之前占用 program 模式。kernel 初始化后 fork 的子进程必须改用 spawn；未使用的管理器及其继承的锁
+在单线程的 at-fork 子进程回调中统一替换一次，早于子进程中的并发首次访问。
+父进程未声明模式或使用 PROGRAM 模式时，模式门禁也在 at-fork 子进程回调中重置。
+子进程中竞争的 PROGRAM/KERNEL 声明共享同一把锁：一种模式获准，另一种在 native Worker
+初始化前抛出异常。继承的 KERNEL 声明不会被重置。
+
+生命周期 owner thread 在调用公开
+`Worker(level=2).init(prewarm_config=..., borrowed_context_generation=...)`、
+`Worker.register(callable)` 和 `Worker.close()` 前绑定借用的 RTS context。
+Simpler 管理 runtime binaries、slot 和 native 清理。注册复用 `CompiledArtifact`
+的公共加载器，校验 KERNEL 能力及 platform/runtime，保存 opaque `CallableHandle`。
+缓存产物复用既有 `ArtifactKey`，私有产物使用对象身份，避免目录覆写后误用旧 handle；
+不定义新散列。并发 prepare 共享成功或失败；registry busy 和容量
+错误原样传播，不新增 drain、wait 或自动淘汰。
+
+pending ticket 在准备和入队前持有 registration 和每次调用的资源。
+`Worker.prepare_submission` 快照参数并返回 `PreparedSubmission`，队列通过原生引用执行提交。
+普通调用轮询 `done`，用 `wait(timeout=0)` 有界观察退休状态。`safe_to_release`
+是资源清理证明，失败路径也遵循此契约。完成状态未知、观察超时或 source 释放失败时保留
+所有者供重试；显式 drain/shutdown 可同步保留的框架 stream 并等待退休。
+安全退休的失败释放资源，同时保留并上报原始异常。
+
+可选 `_torch_npu` 扩展提供生命周期/context、NZ storage 查询、allocator 保护及 Torch 队列桥接。用匹配的
+Torch、torch_npu、CANN 头文件及库，通过 `-DPYPTO_BUILD_TORCH_NPU=ON` 构建；
+它不链接 Simpler C++ 实现或独立 kernel ABI。默认 core 构建不要求这些可选依赖。
+即使启用 `PYTHONOPTIMIZE`，配置阶段仍会执行 C++11 ABI 检查。
+关闭逻辑包装已验证的框架 teardown hooks（torch_npu `2.6.0.post2`、`2.10.0.post2`，
+允许构建后缀），在框架拆除前关闭 PyPTO。无法安全清理时通过 native anchor 保留资源
+直至进程退出，避免 context 销毁后运行析构。
+fork 子进程在框架拆除前通过 native anchor 保留继承的状态，不获取继承的锁，也不关闭父进程的 Worker。
+
+## 直接 JIT 调用
+
+```python
+import pypto.torch
+from pypto.runtime import CompileOptions, ExecutionMode
+
+pypto.torch.init()
+# x and out are real NPU tensors; every Out/InOut buffer is supplied.
+result = op(x, out, config=CompileOptions(execution_mode=ExecutionMode.ONBOARD))
+```
+
+初始化必须先于参数绑定和编译成功完成。省略 `config` 或使用 `CompileOptions` 的默认
+平台时，按初始化绑定的目标编译。直接调用拒绝非默认且不匹配的平台、`RunConfig`
+及分布式配置。没有活跃 `PassContext` 时，编译使用 `init` 绑定的 runtime，包括 HBG；
+存在活跃 context 时，其 runtime 必须与初始化配置一致。解析后的平台和 runtime
+也用于标识缓存产物。`op.compile(..., config=run_config)`
+和 `op.warmup(...)` 保留 program 语义，不要求 kernel 初始化；同一进程内 program
+与 kernel 执行仍互斥。
+
+首次 eager 调用完成 specialization、逻辑签名校验、公共 passes/codegen、产物加载及
+assembly、callable 注册。后续调用复用兼容产物和 handle，runtime Scalar 改变不重编译。
+返回值为调用方 Tensor 的别名，允许重复别名，不分配业务输出。
+capture/replay 要求每个 specialization 已执行 eager 预热并完成注册；冷缓存 miss 会被拒绝。
+
+kernel 调用通过 `runtime.kernel.arguments.BorrowedArguments`，从校验后的 NPU
+CallFrame 构造 TaskArgs，并管理本次调用的 storage 租用，不进入 program 的
+`runtime.tensor_arg.make_tensor_arg`。pending ticket 持有 BorrowedArguments
+直到退休，再调用其 `release()` 方法。
+storage 按基址和完整容量通过 `Buffer.wrap(..., location=worker.device_location)`
+注册。Tensor view 保留字节 offset 和 stride；原生 NZ 使用经过校验的物理 blocked
+维度。同一 storage 的 view 和重叠 pending 调用共享会话 source，每次调用持有租用
+直到 run 退休；最后一个租用通过 `Worker.release_buffer()` 关闭 source 并清除缓存导入。
+释放失败时保留租用供后续重试。Tensor 使用 INPUT/OUTPUT_EXISTING/
+INOUT 和显式 NONE transfer，Scalar 通过带类型的 ctypes 值传给公开
+`TaskArgs.add_scalar`，不隐式执行 H2D。
+
+Python pending ticket 在准备和 `RunOpApiV2` 入队前持有 BorrowedArguments、Torch stream、
+配置、Worker 和 callable。调用线程通过 `stream(false)` 获取原生 stream，不排空 host 队列，
+随后调用 `Worker.prepare_submission(..., caller_stream=..., keepalive=...)`。
+准备阶段快照参数和配置、保留所有者，不启动设备计算或等待执行通道容量。
+
+原生 adapter 在持有 GIL 时读取 `PreparedSubmission.native_handle` 并保留
+`NativeSubmissionRef`。队列回调直接调用 C++ `submit()`；提交、错误记录和原生引用析构均
+不进入 Python。入队期间释放调用线程的 GIL，不使用 `g_used_aclop`。
+原生失败向 Torch 返回非零状态，使后续排队的消费者被丢弃，并在同步时报告错误。
+显式 drain/close 取消这些未执行的提交；prepared ticket 保留原始执行错误。
+adapter 与 Simpler 必须一同构建：头文件从已安装包的
+`simpler_setup.environment.PROJECT_ROOT / "src/common/worker"` 获取，也支持 wheel assets。
+capsule 是同构建接口，不提供独立版本化 ABI。
+
+外层 JIT 返回、原生提交和设备完成是不同阶段。普通 eager ticket 仍需有界 `wait` 观察及
+`safe_to_release` 证明才能释放外部所有者。capture 外回收已销毁 graph 时可能同步历史工作，
+但新调用仍在入队后返回，不等待自身回调。入队抛异常时尝试取消，
+但取消本身不代表清理完成；已消费或清理未完成的 ticket 继续跟踪。显式 shutdown 等待剩余工作，
+Simpler 提交保留原有容量背压。
+
+UT 使用真实初始化状态转换、JIT passes/codegen、公共产物发布/恢复及二进制校验，
+仅模拟外部编译器输出和 native/framework 边界。UT 不证明可选 adapter 真实编译、
+实际 taskQueue/GIL/锁行为、allocator 安全或 NPU 数值正确性。下述依赖设备的 ST
+覆盖数值执行和队列排空回归；跳过的用例不能证明设备执行正确。
+
+## 原生 Torch graph capture
+
+每个 specialization 都必须先执行 eager 调用并同步，再进入 capture。`compile()` 和
+`warmup()` 使用 PROGRAM contract，不能代替 Kernel 注册。capture 只查找已有 KERNEL
+specialization 和 callable，不编译、不加载新 binary、不初始化 Worker。初始化时须关闭诊断。
+如果之前的 eager 调用仍在排队或执行，Worker 会在入队前拒绝本次录图调用。
+结束录图并同步 NPU 后，可以重新录制。
+
+如果 `CacheConfig.extra_source_paths` 中的路径缺失，eager 预热可能通过私有构建成功，
+但 capture 无法按指纹找到该产物。恢复缺失的输入，或在使用进程默认配置时调用
+`pypto.configure_cache(pypto.CacheConfig(enabled=False))`，然后重新执行 eager 预热和同步。
+
+```python
+import torch
+import torch_npu
+import pypto.torch
+
+pypto.torch.init()
+op(x, out)  # Existing @pl.jit kernel, with caller-owned NPU input/output tensors.
+torch_npu.npu.synchronize()
+# Restore any InOut state changed by eager warmup before recording.
+graph = torch_npu.npu.NPUGraph()
+with torch_npu.npu.graph(graph):
+    op(x, out)
+graph.replay()
+torch_npu.npu.synchronize()
+graph.reset()
+op(x, out)  # Automatically reclaim the destroyed graph before enqueueing this call.
+torch_npu.npu.synchronize()
+```
+
+PyPTO 在每次调用时，通过不排空队列的 stream 查询获取当前 ACL model。session 按 model
+分组，使用 Simpler 同构建版本的 `_register_model_destroy_notice(anchor)` 共享 model 销毁通知。
+每次调用仍独立持有 preparation、参数快照和资源。收到旧 model 的销毁通知后，其地址可被
+新 model 复用。PyPTO 不持有 Python graph 对象，也不修改或包装任何 `NPUGraph` 方法；
+capture begin/end、replay 和 reset 全由原生 torch_npu graph 上下文管理。
+同一个 graph 的所有 PyPTO 节点须在同一条 stream 上录制。如果第二条 stream 加入同一个
+graph 并调用 PyPTO，运行时会在提交前拒绝该调用，Worker 仍可继续使用。录制后可在其他 stream 上 replay。
+
+capture 与 eager 使用相同的无 GIL native submit 回调，入队后返回输出别名，不等待回调。
+原生框架的 capture-end 边界负责在 RTS 结束录制前排空 host queue。replay 不进入 Python
+JIT。地址、scalar 值和 Host 决定的结构固定；按流顺序修改固定地址上的设备数据会影响
+后续 replay。并发 replay 未获验证。
+
+结束 capture 或同步一次 replay 均不代表 graph 不会再使用资源。captured ticket 持有
+Tensor/storage、stream 和 callable，直到收到 native model 销毁通知并完成受检清理。
+后续普通 `op()` 在自身回调入队前自动回收已销毁 graph 的资源。由于 replay 可使用不同于
+录制的 stream，这一步可能同步整个设备上的历史工作。尚存活的 graph 保持资源并可继续回放。
+
+调用所在的 stream 正在录图时会推迟回收，包括新 model 复用已销毁 model 地址的情形。
+eager 提交也会检查 PyPTO 仍持有的录制 stream，因此排队等待加入录图的 stream 不会触发 eager 清理。
+若另一条 stream 上的录图没有 PyPTO 持有的资源，回收仍可能触发整卡同步，导致 Worker 进入失败状态。
+请在此类录图结束后再发起会回收旧图的普通调用。capture 内可以轮询已完成的 eager 预热并将其移出 native
+执行队列，但 finalization 推迟到录制结束后。最终仍以 Simpler 的 `safe_to_release` 为
+释放 owner 的条件。
+清理失败时保留 owner 并拒绝新提交。若之后没有 op 调用，则在 shutdown 时尝试清理。
+不提供公开 `drain()` API，没有后台回收线程，用户无需额外调用清理接口。
+
+已有 shutdown hook 不会 reset 或禁止用户 graph。Worker close 时若 graph 仍存活，会保留其资源，
+处理完其他待清理的 ticket 后报告错误，期间可能等待 eager 调用完成。进程退出前应 reset 或销毁 graph。销毁失败、部分录制、同步失败、
+native release 失败均保留 owner，以便重试清理。
+
+`tests/st/runtime/kernel/test_torch_capture.py` 覆盖 HBG/TMR、task queue 0/1：冷调用拒绝、
+三个存活 graph 中交错的多个 Torch/PyPTO 节点、其他 stream 上修改输入后的 replay、固定
+scalar 快照、独立 model 释放、其余 graph 继续 replay，以及随后复用 eager 路径。
+单测还覆盖排队回调、model 地址复用、retention 失败、清理重试和 graph 方法保持原样。
+CPU 测试不能代表硬件验证。
 
 ## 调用元数据与所有权
 
-[`CallSignature`](../../../../python/pypto/torch/interop.py) 一次性复制共享的
+[`CallSignature`](../../../../python/pypto/torch/interop.py) 持有共享的不可变
 `ir.param_info.ParamInfo` 签名。`describe_call(args)` 复用 `bind_complete_args`，
 所有 Out/InOut 参数必须在查询框架上下文前完整传入。返回别名（return alias）使用
 完整参数列表中的 Tensor 索引，不能指向 Scalar 或不存在的参数。
@@ -20,8 +298,8 @@
 | `stream` | 本次 torch_npu 当前 stream 对象，由 frame 保持引用。 |
 | `return_tensors` | 经校验的返回别名选择的原始调用方对象。 |
 
-Tensor/Scalar 的排列不定义 native ABI 布局。后续 native 参数编码需同时消费这些值
-和经过校验的 kernel descriptor。地址、Scalar 实际值和 stream 属于每次调用状态，
+Tensor/Scalar 的排列不定义 native ABI 布局。native 参数编码同时消费这些值
+和经过校验的产物 metadata。地址、Scalar 实际值和 stream 属于每次调用状态，
 不进入编译 key 或持久 metadata。
 
 frame 持有每个 Tensor 及其 storage 对象。`alias_result()` 返回 `None`、单个已有
@@ -33,17 +311,28 @@ frame 使用期间，调用方不能 resize 或使借用的 storage 失效。
 
 - 接受同一设备上的真实 NPU torch Tensor。拒绝 CPU、Meta/Fake Tensor 和 Worker
   自有对象，不自动选择 program mode。
+- BOOL Tensor 在编译或源注册前被拒绝：固定版本运行时缺少借用 BOOL Tensor 的类型映射。
+  BOOL Scalar 仍受支持。
 - 对照 `ParamInfo` 校验 dtype 和 rank。静态 carrier 维度必须匹配；`-1` 维度使用
   本次大小。打包 FP4 直接使用 `ParamInfo` 已提供的 carrier shape，不再次展开。
 - 要求 base NCHW (0) 或 ND (2) 格式的连续 strided view，保留非零 storage offset
   和逻辑地址。其他格式、转置 view、未解析的 conjugate/negative view 及无效 storage
   边界明确报错，不进行复制或格式转换。
-- 空 view 不访问任何元素，因此非负 storage offset 可以超过 storage 容量；
-  仅对非空 view 校验访问范围上界。
-- 允许完全相同的 Tensor view 别名、同一 storage 上互不相交的 view，以及重叠的
+- 显式 `layout="NZ"` 且 `platform="a2a3"` 时允许只读 FP16/BF16/INT8 的原生
+  format 29 输入；物理维度必须对应完整、无 padding、零 storage offset 的 NZ 矩阵。
+  声明 NZ 的参数拒绝 base-format storage，适配器不转换布局。
+  物理描述符查询按需加载可选 native adapter；UT 仅替换该查询边界。
+  签名校验直接比较逻辑 Torch shape 与逻辑 `ParamInfo`；物理查询独立校验
+  blocked 维度和字节容量。
+- `CallSignature` 接受空 view：它们不访问任何元素，因此非负 storage offset 可以
+  超过 storage 容量；仅对非空 view 校验访问范围上界。eager launch 的运行时描述符
+  契约更严格，要求 rank 为 1..5，extent/stride 为正 u32 值。
+  即使 frame 校验成功，零尺寸 Tensor 仍会在编译或注册前被拒绝；空 view 的互操作
+  测试仅覆盖 frame 校验。
+- 允许字节区间完全一致的别名（可具有不同 dtype/shape）、同一 storage 上互不相交的 view，以及重叠的
   只读 view。涉及 Out/InOut 的部分重叠需要更丰富的别名契约，当前明确拒绝。
 - 使用 program Scalar 类型映射复制 Python 或类型匹配的 ctypes Scalar。
-  整数必须位于声明类型范围内，不将浮点数静默截断成整数。这不改变 JIT 的运行时
+  整数必须位于声明类型范围内，不将浮点数静默截断成整数，拒绝有限浮点值溢出。这不改变 JIT 的运行时
   Scalar 或常量分类。
 - autograd 开启时拒绝需要梯度的 Tensor；`torch.no_grad()` 推理可以借用模型参数，
   但不提供 backward 实现。
@@ -55,7 +344,7 @@ frame 使用期间，调用方不能 resize 或使借用的 storage 失效。
 
 ## 内部 schema 与 Fake/Meta 辅助
 
-`pypto.torch.registration.RegistrationSignature` 复制相同的 `ParamInfo` carrier shape
+`pypto.torch.registration.RegistrationSignature` 持有相同的不可变 `ParamInfo` carrier shape
 及返回参数索引。`schema(name)` 将 Out/InOut Tensor 标记为可写，并把每个 Tensor
 返回值关联到对应输入的别名集合（alias set）。全部参数均须传入，不推导输出分配。
 Scalar 输入映射为 dispatcher 的 `SymInt`、`float` 或 `bool`。`SymInt` 接受普通整数，
@@ -97,14 +386,14 @@ API 选择测试在 PyTorch 2.6 上模拟旧注册入口，验证 Fake/Meta disp
 
 ## 可选依赖与范围
 
-`import pypto.torch` 不导出执行 API。导入该包、`interop` 或 `registration` 模块不请求 torch_npu、
+`import pypto.torch` 导出 `init`，初始化后的直接 JIT 调用通过 eager 路径提交 kernel。导入该包、`interop` 或 `registration` 模块不请求 torch_npu、
 Simpler 或 native launch 扩展；`torch` 仍是 PyPTO 的常规依赖。真正描述 NPU 调用时
 才按需加载 `torch_npu`，缺失时给出针对性的错误信息。
 
-本基础能力覆盖 metadata 校验、Python 调用 frame 所有权及内部 schema/Fake 辅助，
-不表示 kernel launch、
-taskQueue 顺序、allocator 安全、eager 数值执行或 ACLGraph 已可用。公开入口切换
-必须等待 native adapter 和 runtime 集成完成。
+公共编译、metadata/缓存加载、调用 frame 所有权、进程初始化和 eager 提交均已实现。
+直接 JIT 调用使用 Torch 队列桥接，显式 `compile()` 保留 program 执行语义。
+单元测试通过模拟执行边界验证队列顺序和资源生命周期。native adapter 构建、真实设备
+数值正确性、allocator 安全以及目标框架版本上的 capture/replay 仍需设备验证。
 
 ## 验证
 
@@ -127,8 +416,106 @@ PyPTO 自身行为与已安装的框架插件。查找器的负向测试确保 C
 
 `tests/st/runtime/kernel/test_torch_interop.py` 核对真实 NPU Tensor、非默认 stream、
 offset view 和非连续输入拒绝行为。没有真实 NPU 或所选平台为模拟器时跳过。
-这些是 metadata 测试，不是 PyPTO kernel 执行测试。
+这些测试包含 metadata 验证，以及使用 native adapter 的子进程队列回归测试：
+验证持有 GIL 的 `stream.query()` 和 `empty_cache()` 能完成队列排空。
+队列回归使用测试专用原生 capsule，将回调阻塞到原生线程释放 gate；另外通过有界等待
+持续持有 GIL，验证回调仍能前进。这些测试隔离队列/GIL 行为，不启动 PyPTO 设备 kernel。
 
 `tests/ut/torch/test_registration.py` 覆盖 schema mutation/alias 契约、Fake/Meta
 与符号输入、隔离导入、重复定义，以及不依赖真实 kernel executor 的测试内
 dispatcher/compiler 集成。
+
+`tests/st/runtime/kernel/test_torch_eager.py` 新增 eager 数值执行 ST，覆盖单次调用、
+八次具有数据依赖的连续调用，以及 Torch NPU/PyPTO 交错调用。三种场景均覆盖默认和
+非默认 stream、两种受支持的 runtime 和 task queue 模式 0/1，并在独立解释器中执行以隔离进程执行模式。
+CI 使用单独的 pytest 步骤，确保父进程尚未初始化设备。
+所有结果在最后一次 stream 同步后与 CPU 参考值比较，连续调用和交错调用之间不插入
+同步。输出缓冲区预填 NaN，并改变运行时 scalar，以检测漏写和过期参数。
+
+```bash
+python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a2a3 --device=0 -v
+```
+
+24 个执行用例需要真实 NPU、`torch_npu` 和可选 `pypto._torch_npu` adapter；缺少
+这些依赖或指定 `--codegen-only` 时跳过。另有两个 codegen 冒烟用例，分别为两种
+runtime 完整编译测试 kernel，但不验证设备执行。执行用例被跳过时，CI 通过不能
+证明 eager 数值执行正确。
+
+## SHMEM 图与 Qwen3 TP 工作负载
+
+`pypto.torch.init()` 后，通过通常的 `@pl.jit` 接口调用进程内 SHMEM 内核。
+每个 `pld.DistributedTensor` 参数使用 `ShmemWindow.as_torch_tensor()` 返回的连续视图。
+例如 `tput_chip(x, src, dst)` 只传声明中的参数。编译器记录每个生成的 `CommContext`
+对应的张量。运行时校验视图所属窗口，填充上下文槽，并保留窗口直到异步任务或图回放退役。
+默认 WORLD 组使用 Gloo，NPU 后端在 WORLD 内集合分配对称内存。
+
+可用 `examples/distributed/08_gloo_shmem_collectives.py --prepare-only` 在 CPU 上准备 JIT
+缓存。双 rank 设备运行使用同一套 PTOAS、CANN 和 SHMEM 环境及同一产物目录。图和模型基准也支持预构建产物，参数同样
+使用张量视图。早于通信上下文绑定元数据的产物需要重新编译。
+
+同步设备任务、销毁引用窗口的图并排空提交票据后，可移除窗口及其视图的引用。底层分配由
+Torch 对称内存后端管理。
+
+`tests/st/runtime/kernel/test_gloo_shmem_capture.py` 录制包含本地内核与 SHMEM
+通信的真实 Torch 图，覆盖 2／4／8 rank 的 TSTORE、TPUT、allreduce、变化输入回放、
+设备屏障和图资源回收。在设备分配外执行
+`tests/st/runtime/kernel/capture_kernels.py --artifacts <directory>`；
+HBG 使用 `--runtime host_build_graph` 和独立目录。分配设备后，通过 torchrun
+执行，设置 `PYPTO_SHMEM_EAGER_ARTIFACTS=<directory>`，分别测试
+`TASK_QUEUE_ENABLE=0` 和 `1`。
+
+`examples/models/qwen3_tp` 使用已有 KERNEL worker 实现固定形状的 Qwen3-14B
+预填充（prefill）和解码（decode），没有 PROGRAM worker 或 PROGRAM 上下文借用。
+Gloo 引导 SHMEM 窗口建立；每次归约依次发布数据、执行可复用设备屏障、求和远端数据、
+执行第二次屏障后再复用。eager 与 capture 使用同一序列。权重采用 BF16 存储、
+FP32 中间计算和显式舍入边界，不宣称与 Hugging Face eager BF16 逐位一致。
+
+申请设备前准备编译产物及各 rank 权重：
+
+```bash
+WORLD_SIZE=2 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m examples.models.qwen3_tp.prepare   --artifacts build/qwen-kernel/artifacts --weights build/qwen-kernel/weights   --model /path/to/Qwen3-14B
+```
+
+在已分配设备上，从仓库根目录以模块方式启动基准测试。
+
+```bash
+torchrun --standalone --nproc-per-node=2 --module tests.benchmarks.qwen3_kernel \
+  --mode eager --artifacts build/qwen-kernel/artifacts --weights build/qwen-kernel/weights \
+  --prompt-ids prompt.json --output result.json
+```
+
+使用 `--mode capture` 测量图回放。默认预热一次后测量五次请求，
+每次贪心生成八个 token。输入文件为非空 token ID JSON 数组，最多 32 个 token；
+batch 为 1，总缓存长度最多 128。
+
+runner 将 attention 的准备、scores、softmax、context 和 cast 合为每层一次提交，
+保留原来的五个设备任务及调用方中间缓冲区。每 rank 每次前向调用数由 763 降为 603。
+使用 `--unfused-attention` 运行分开提交的对照，或在 eager 模式使用 `--paired-attention`
+在同一进程交替测量两种配置。配对测试分别预热，并在计时外检查所有 logits 逐位一致。
+
+TP2 HBG eager 还将 attention 与其归约合并提交，FFN 与其归约也合并提交。Decode
+先单独提交 KV 写入，后续 attention 再读取只读缓存切片。使用
+`--paired-layer-grouping --warmups 3` 在同一进程对比半层分组和仅合并 attention 的路径。
+`--profile-host` 使用 cProfile 记录每种配置的一次测量请求，诊断耗时包含 profiler 开销。
+
+capture 按 `(position, token_count)` 缓存图，固定张量地址和标量绑定；后续请求
+更新输入内容后重放。该有限范围示例不是通用动态位置推理服务。关闭 worker 前重置所有图。
+
+两种模式均设置 `ring_task_window=16`、`ring_heap=1048576` 字节及
+`ring_dep_pool=64`。capture 的各入口最多提交五个任务，模型使用调用方提供的中间张量。
+准备阶段默认选择 HBG，在有序调用之间共享堆暂存空间。可通过
+`--runtime tensormap_and_ringbuffer` 选择 TMR 进行 eager 执行；但缓存完整模型的全部图时，
+即使缩小 ring，TMR 保留的逐调用 runtime pool 仍可能耗尽设备内存。
+新图录制后，各 rank 先通过 Gloo 集合，再进行首次回放，避免较早完成的 rank 在设备屏障
+中等待仍在录制的对端而超时。缓存图的后续回放没有这一 Host 集合。回放只同步设备完成，
+不逐项回收仍存活图的 ticket；这些 ticket 在最终重置图后统一回收。
+
+使用同模型、TP 数、输入和输出长度，与 `tests/benchmarks/qwen3_native_vllm.py`
+比较。后者使用已安装 vLLM 的默认图配置；`--enforce-eager` 选择 eager 基线。
+使用原生 `VLLM_BATCH_INVARIANT` 设置时，输出也会记录该设置。
+结果应记录所选配置及依赖版本。
+主要比较包含生成与采样的预热后请求墙钟耗时；阶段计时的引擎边界不同，应分别标注。
+初始化和图录制不计入预热后的测量。vLLM 初始化中的内部编译仍在分配设备的任务内执行；
+PyPTO 产物则提前准备。独立 runner 在贪心采样前将 logits 拷贝至 CPU；vLLM
+使用自己的调度、采样与 KV 缓存实现。保留原始样本及 token，并在 CPU 上运行
+`tests/st/distributed/test_qwen3_tp_reference.py` 验证 logits 后，再将计时视为有效模型结果。

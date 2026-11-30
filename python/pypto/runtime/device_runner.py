@@ -46,10 +46,10 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from pypto._external_source import kernel_binary_cache_path
+from pypto._external_source import external_source_digest, kernel_binary_cache_path
 from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
-from . import _callable_identity
+from . import _callable_identity, _device_image, _vpto
 from ._binary_cache import (
     BinaryCacheContext,
     binary_context_lock,
@@ -61,10 +61,10 @@ from .elf_parser import extract_text_section
 from .kernel_compiler import KernelCompiler
 from .pto_isa import ensure_pto_isa_root
 from .task_interface import (
-    CallConfig,  # pyright: ignore[reportAttributeAccessIssue]
-    ChipCallable,  # pyright: ignore[reportAttributeAccessIssue]
-    CoreCallable,  # pyright: ignore[reportAttributeAccessIssue]
-    Worker,  # pyright: ignore[reportAttributeAccessIssue]
+    CallConfig,
+    ChipCallable,
+    CoreCallable,
+    Worker,
 )
 
 if TYPE_CHECKING:
@@ -105,33 +105,71 @@ def _load_binary(path: Path) -> bytes | None:
         return None
 
 
+_GeneratedCodeKey = tuple[str, str, str, tuple[str, ...], str]
+
+
+def _generated_code_key(kernel: dict[str, Any]) -> _GeneratedCodeKey | None:
+    """Code identity within one chip/compiler context; legacy/external entries stay separate."""
+    if kernel.get("external", False) or kernel.get("builtin", False) or not kernel.get("code_name"):
+        return None
+    return (
+        kernel["code_name"],
+        str(Path(kernel["source"]).resolve()),
+        kernel["core_type"],
+        tuple(kernel.get("extra_include_dirs") or ()),
+        external_source_digest(_vpto.source_paths(kernel.get("vpto_sources")))
+        if kernel.get("vpto_sources")
+        else "",
+    )
+
+
+def _generated_cache_identity(kernel: dict[str, Any]) -> str | int:
+    key = _generated_code_key(kernel)
+    if key is None:
+        return kernel.get("func_id", "anon")
+    # Artifact relocation must not change code identity. The source filename and
+    # code symbol identify generated files; the enclosing binary context checks
+    # runtime, toolchain, target and PTO-ISA revisions before any cache lookup.
+    contract = (key[0], Path(key[1]).name, key[2], key[3])
+    return external_source_digest([kernel["source"]], metadata=(repr(contract),), include_dirs=key[3])[:24]
+
+
 def _kernel_cache_file(
     cache_dir: Path,
-    kernel: dict,
+    kernel: dict[str, Any],
     platform: str,
     pto_isa_root: str,
     runtime_name: str,
     compiler: KernelCompiler,
+    *,
+    helper_snapshot: tuple[str, ...] | None = None,
 ) -> Path:
     """Return a collision-free cache path for one compiled kernel binary."""
     include_dirs = []
-    if kernel.get("external", False):
+    if kernel.get("external", False) or kernel.get("builtin", False):
         include_dirs = [
             *compiler.get_incore_include_dirs(),
             *compiler.get_kernel_include_dirs(runtime_name),
             *(kernel.get("extra_include_dirs") or ()),
         ]
-    return kernel_binary_cache_path(
+    helpers = _vpto.source_paths(kernel.get("vpto_sources"))
+    if helpers:
+        _vpto.validate_target(platform, kernel["core_type"])
+    path = kernel_binary_cache_path(
         cache_dir,
         source=kernel["source"],
         core_type=kernel["core_type"],
-        func_id=kernel.get("func_id", "anon"),
+        func_id=_generated_cache_identity(kernel),
         platform=platform,
-        external=bool(kernel.get("external", False)),
+        external=bool(kernel.get("external", False) or kernel.get("builtin", False)),
         pto_isa_root=pto_isa_root,
         runtime_name=runtime_name,
         include_dirs=include_dirs,
     )
+    if helpers:
+        identity = compiler.vpto_cache_identity(helpers, kernel["core_type"], snapshot=helper_snapshot)
+        path = path.with_name(f"{path.stem}_vpto_{identity[:24]}{path.suffix}")
+    return path
 
 
 def _clean_git_revision(repo_root: Path) -> tuple[bool, str | None]:
@@ -250,7 +288,7 @@ def _temporary_env(env_updates: dict[str, str]):
 
 
 def _compile_single_kernel(
-    kernel: dict,
+    kernel: dict[str, Any],
     compiler: KernelCompiler,
     platform: str,
     pto_isa_root: str,
@@ -292,27 +330,77 @@ def _compile_single_kernel(
     """
     source = Path(kernel["source"])
     core_type = kernel["core_type"]
+    policy = kernel.get("binary_policy", "ordinary")
+    if policy not in ("ordinary", "a5-text-only"):
+        raise ValueError(f"Unsupported external binary policy: {policy!r}")
+    text_only = policy == "a5-text-only"
+    includes: list[str] = list(kernel.get("extra_include_dirs") or ())
+    if text_only:
+        if platform != "a5" or not kernel.get("external"):
+            raise ValueError("a5-text-only requires an external A5 kernel")
+        sdk_root = getattr(compiler.sdk.ccec, "ascend_home_path", None)
+        if not isinstance(sdk_root, str) or not sdk_root:
+            raise ValueError("a5-text-only requires the compiler's CANN SDK root")
+        cann_include = Path(sdk_root) / "asc" / "include"
+        if not (cann_include / "c_api" / "asc_simd.h").is_file():
+            raise ValueError(f"a5-text-only requires C API headers at {cann_include}")
+        includes.extend((str(cann_include), str(cann_include.parent), str(Path(sdk_root) / "include")))
+    helpers = _vpto.source_paths(kernel.get("vpto_sources"))
+    if helpers:
+        _vpto.validate_target(platform, core_type)
 
     ext = ".so" if platform.endswith("sim") else ".o"
-    is_external = bool(kernel.get("external", False))
+    # Templates and external sources keep per-registration compilation contracts.
+    # Neither may race on a source-adjacent output when signatures differ.
+    is_external = bool(kernel.get("external", False) or kernel.get("builtin", False))
     output_file = None if is_external else source.with_suffix(ext)
+    if _generated_code_key(kernel) is not None:
+        output_file = source.with_name(f"{source.stem}_{_generated_cache_identity(kernel)}{ext}")
+    # Helper builds use only the final content/toolchain-keyed cache. Legacy
+    # source-adjacent outputs do not prove which helper objects they contain.
+    if helpers or text_only:
+        output_file = None
 
+    # Resolve the publication key before compilation. For VF helpers this also
+    # freezes the source snapshots consumed by KernelCompiler; re-reading paths
+    # after compilation could publish old code under a newly edited policy.
+    helper_snapshot = _vpto.snapshot_sources(helpers) if helpers else None
+    cache_file = (
+        _kernel_cache_file(
+            cache_dir, kernel, platform, pto_isa_root, runtime_name, compiler, helper_snapshot=helper_snapshot
+        )
+        if cache_dir is not None and not text_only
+        else None
+    )
     raw = None if force_rebuild or output_file is None else _load_binary(output_file)
-    if raw is None:
+    compiled = raw is None
+    if compiled:
+        helper_options: dict[str, Any] = (
+            {"vpto_sources": helpers, "_vpto_snapshot": helper_snapshot} if helpers else {}
+        )
+        if text_only:
+            helper_options["text_only"] = True
         raw = compiler.compile_incore(
             kernel["source"],
             core_type=core_type,
             pto_isa_root=pto_isa_root,
             runtime_name=runtime_name,
-            extra_include_dirs=kernel.get("extra_include_dirs"),
+            extra_include_dirs=includes,
+            **helper_options,
         )
-        if output_file is not None:
-            _save_binary(raw, output_file)
-
+    assert raw is not None
+    if not platform.endswith("sim"):
+        # Source-adjacent ELFs can bypass compile_incore. Validate before
+        # extraction or publishing either the raw ELF or stripped cache entry.
+        if helpers:
+            _vpto.validate_device_image(raw)
+        else:
+            _device_image.validate_device_entry(raw)
     kernel_bin = raw if platform.endswith("sim") else extract_text_section(raw)
+    if compiled and output_file is not None:
+        _save_binary(raw, output_file)
 
-    if cache_dir is not None:
-        cache_file = _kernel_cache_file(cache_dir, kernel, platform, pto_isa_root, runtime_name, compiler)
+    if cache_file is not None:
         _save_binary(kernel_bin, cache_file)
 
     return raw, kernel_bin
@@ -425,7 +513,7 @@ def _missing_kernel_config_error(work_dir: Path) -> FileNotFoundError:
                 '       eval "$(pypto-setup --export)"'
             )
 
-    recovery_steps = []
+    recovery_steps: list[str] = []
     if configuration_step is not None:
         recovery_steps.append(configuration_step)
     recovery_steps.extend(
@@ -449,7 +537,9 @@ def _missing_kernel_config_error(work_dir: Path) -> FileNotFoundError:
     )
 
 
-def _compile_and_assemble(
+# Reached only through function-scope lazy imports (pyright's unused analysis
+# discounts cross-module references to private symbols).
+def _compile_and_assemble(  # pyright: ignore[reportUnusedFunction]
     work_dir: Path,
     platform: str,
     *,
@@ -570,9 +660,12 @@ def _compile_and_assemble_locked(
 
     # --- Parallel compilation ---
 
-    def _compile_one_kernel(kernel: dict) -> tuple[int, CoreCallable, bytes]:
-        func_id = kernel["func_id"]
-
+    def _compile_one_kernel(kernel: dict[str, Any]) -> bytes:
+        if kernel.get("binary_policy", "ordinary") != "ordinary":
+            # A stripped cache entry carries no ELF/stack admission proof.
+            return _compile_single_kernel(
+                kernel, compiler, platform, pto_isa_root, runtime_name, force_rebuild=True
+            )[1]
         # Check cache/ for pre-stripped binary (written by prebuild_binaries)
         prebuild_cache = work_dir / "cache"
         cache_file = _kernel_cache_file(
@@ -586,8 +679,7 @@ def _compile_and_assemble_locked(
         # GENERATED carries source identity, not proof for inherited mutable binaries.
         cached_bin = None if save_prebuilt else _load_binary(cache_file)
         if cached_bin is not None:
-            sig = kernel.get("signature", [])
-            return (func_id, CoreCallable.build(signature=sig, binary=cached_bin), cached_bin)
+            return cached_bin
 
         # Compile via shared function and populate the content-addressed cache.
         _, kernel_bin = _compile_single_kernel(
@@ -600,8 +692,7 @@ def _compile_and_assemble_locked(
             force_rebuild=save_prebuilt,
         )
 
-        sig = kernel.get("signature", [])
-        return (func_id, CoreCallable.build(signature=sig, binary=kernel_bin), kernel_bin)
+        return kernel_bin
 
     def _compile_orchestration() -> bytes:
         source = Path(orchestration["source"])
@@ -622,13 +713,28 @@ def _compile_and_assemble_locked(
             force_rebuild=save_prebuilt,
         )
 
-    max_workers = min(64, 1 + len(kernels))
+    # Submit one compilation per code unit. Registration construction happens
+    # only after every future succeeds, with no executor task waiting on a child.
+    code_units: dict[_GeneratedCodeKey | tuple[int], dict[str, Any]] = {}
+    registration_keys: list[_GeneratedCodeKey | tuple[int]] = []
+    for index, kernel in enumerate(kernels):
+        key = _generated_code_key(kernel) or (index,)
+        registration_keys.append(key)
+        code_units.setdefault(key, kernel)
+    max_workers = min(64, 1 + len(code_units))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         fut_orch = executor.submit(_compile_orchestration)
-        fut_kernels = [executor.submit(_compile_one_kernel, k) for k in kernels]
-
+        futures = {key: executor.submit(_compile_one_kernel, k) for key, k in code_units.items()}
         orch_so_binary = fut_orch.result()
-        kernel_binaries = [f.result() for f in fut_kernels]
+        binaries = {key: future.result() for key, future in futures.items()}
+    kernel_binaries = [
+        (
+            kernel["func_id"],
+            CoreCallable.build(signature=kernel.get("signature", []), binary=binaries[key]),
+            binaries[key],
+        )
+        for kernel, key in zip(kernels, registration_keys, strict=True)
+    ]
 
     # Assemble ChipCallable
     orch_sig = orchestration.get("signature", [])
@@ -671,7 +777,7 @@ def _compile_and_assemble_locked(
 # ---------------------------------------------------------------------------
 
 
-def _execute_on_device(  # noqa: PLR0913
+def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR0913
     chip_callable: ChipCallable,
     orch_args: list[Any],
     platform: str,
@@ -689,6 +795,7 @@ def _execute_on_device(  # noqa: PLR0913
     enable_scope_stats: bool = False,
     config: RunConfig | None = None,
     runtime_env: dict[str, str] | None = None,
+    host_tensor_indices: tuple[int, ...] | list[int] = (),
 ) -> None:
     """Execute *chip_callable* on device via Simpler's unified ``Worker``.
 
@@ -824,11 +931,14 @@ def _execute_on_device(  # noqa: PLR0913
         if active is not None:
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 
-            wire_args = _coerced_to_orch_args(orch_args, active._impl)
+            wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
             active._run_chip(chip_callable, wire_args, cfg)
             return
         # The one-shot path opens its own device context, so it takes the same
         # lock ChipWorker.init() does -- see _device_init_lock's rationale.
+        from ._execution_mode import claim_program_mode  # noqa: PLC0415
+
+        claim_program_mode()
         with _device_init_lock:
             worker = Worker(
                 level=level,
@@ -844,7 +954,7 @@ def _execute_on_device(  # noqa: PLR0913
         try:
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 
-            wire_args = _coerced_to_orch_args(orch_args, worker)
+            wire_args = _coerced_to_orch_args(orch_args, worker, host_tensor_indices)
             # Simpler's L2 ABI now dispatches by callable id (see runtime PR #710);
             # register the callable, run it, then close — close() runs finalize()
             # so explicit unregister is unnecessary here.
@@ -921,7 +1031,7 @@ _OrchArgsTuple = tuple[list[Any], dict[str, Any], dict[str, torch.Tensor], dict[
 
 
 def _collect_orch_args(
-    items: list[tuple[str, torch.Tensor | ctypes._SimpleCData]],
+    items: list[tuple[str, torch.Tensor | ctypes._SimpleCData[Any]]],
     is_output: Callable[[str], bool],
 ) -> _OrchArgsTuple:
     """Normalize ordered ``(name, value)`` pairs for worker-owned packing.
@@ -951,7 +1061,10 @@ def _collect_orch_args(
                 outputs[name] = val
             else:
                 inputs[name] = val
-        elif isinstance(val, ctypes._SimpleCData):
+        # The isinstance is provably true under the declared item union, but it is
+        # a deliberate dispatch guard: a type outside the union must fall through
+        # silently rather than reach the scalar branch.
+        elif isinstance(val, ctypes._SimpleCData):  # pyright: ignore[reportUnnecessaryIsInstance]
             orch_args.append(val)
             all_tensors[name] = val.value
 

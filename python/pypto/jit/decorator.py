@@ -35,8 +35,8 @@ Public API
 
     @pl.jit.graph
     def layer(a: pl.Tensor, c: pl.InOut[pl.Tensor]):        # FunctionType.Graph
-        with pl.at(level=pl.Level.CORE_GROUP):              # recorded once,
-            ...                                             # replayed after
+        with pl.at(level=pl.Level.CORE_GROUP):              # recorded on HBG,
+            ...                                             # submitted directly on TMR
 
     @pl.jit
     def entry(a: pl.Tensor, c: pl.Out[pl.Tensor]):
@@ -45,17 +45,16 @@ Public API
 
 JITFunction.__call__ flow
 -------------------------
-1. Capture namespaces and refresh deps when referenced JIT bindings change.
-2. Classify args: tensor vs scalar.
+1. Require successful Torch kernel initialization and reject graph capture.
+2. Capture namespaces, refresh dependencies and classify tensor/scalar arguments.
 3. Extract TensorMeta from torch.Tensor arguments.
 4. Scan entry + dep ASTs for bind_dynamic declarations.
 5. Resolve compile options; bypass caching for diagnostics or explicit output requests.
 6. Build CacheKey including referenced constants (dynamic dims → None in shape tuple).
-7. Cache hit  → execute cached CompiledProgram on device → return result.
-8. Cache miss → specialize (entry + deps) → pl.parse() → ir.compile() → cache → execute → return.
+7. Cache hit → validate the shared KERNEL artifact and current call frame.
+8. Cache miss → specialize → parse → shared compilation → cache KERNEL artifact.
+9. Reuse/register the callable and enqueue Worker.submit on the Torch stream.
 """
-
-from __future__ import annotations
 
 import ast
 import copy
@@ -64,17 +63,17 @@ import inspect
 import json
 import os
 import re
-import textwrap
 import threading
-import types
-import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
+from pypto._artifact_contract import ArtifactExecutionMode
 from pypto._cache_config import capture_cache_config, record_stats, time_stage
+from pypto._environment import explicit_env_request
 from pypto._external_source import external_source_digest
 from pypto._identity import digest_record
+from pypto._target import _parse_platform, _platform_string, runtime_implementation_name
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import emit_source_loc_default
 from pypto.compile_profiling import get_active_profiler
@@ -84,22 +83,28 @@ from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
 from pypto.pypto_core import passes as _passes
 from pypto.pypto_core.passes import runtime_kind_to_name
+from pypto.runtime.comm_domain import DomainTensor
 
+from . import _arguments, _ast_analysis, _call_binding, _tensor_meta
+from ._signature_variants import build_contexts as _build_signature_contexts
 from ._source import cache_in_snapshot, capture_namespaces
 from .cache import CacheKey, compute_source_hash, make_cache_key
 from .specializer import (
     DynDim,
-    ShapeDim,
     SpecializeContext,
     Specializer,
     TensorMeta,
     _classify_params,
-    _collect_annotation_dynamic_dims,
-    _collect_dynvar_names,
     build_specialize_context,
+    extern_return_annotation_fingerprint,
     free_name_source,
     func_name_lookup,
+    tile_annotation_fingerprints,
 )
+
+if TYPE_CHECKING:
+    from pypto.jit.external.protocols import ExternalJITBinding
+    from pypto.runtime.kernel.session import KernelConfig
 
 # ---------------------------------------------------------------------------
 # Error message rewriting for JIT compilation
@@ -135,358 +140,9 @@ def _rewrite_jit_error(exc: Exception, rename_map: dict[str, str]) -> Exception:
     return new_exc
 
 
-# ---------------------------------------------------------------------------
-# torch-optional dtype conversion
-# ---------------------------------------------------------------------------
-
-# Sentinel list: empty means not yet loaded; [None] means torch unavailable;
-# [torch_module] means torch is loaded.
-_TORCH_CACHE: list[Any] = []
-_TORCH_DTYPE_MAP: dict[Any, DataType] = {}
-
-
-def _get_torch() -> Any:
-    """Return the torch module, or None if not installed. Result is cached."""
-    if not _TORCH_CACHE:
-        try:
-            import torch  # noqa: PLC0415
-
-            _TORCH_CACHE.append(torch)
-            _TORCH_DTYPE_MAP.update(
-                {
-                    torch.float16: DataType.FP16,
-                    torch.float32: DataType.FP32,
-                    torch.bfloat16: DataType.BF16,
-                    torch.int8: DataType.INT8,
-                    torch.int16: DataType.INT16,
-                    torch.int32: DataType.INT32,
-                    torch.int64: DataType.INT64,
-                    torch.uint8: DataType.UINT8,
-                    torch.bool: DataType.BOOL,
-                }
-            )
-            # Optional low-precision MX dtypes (PyTorch 2.1+/2.3+/2.7+); required
-            # for MX DSL ST. float4_e2m1fn_x2 is the packed MXFP4 weight dtype.
-            for _torch_name, _pto_dt in (
-                ("float8_e4m3fn", DataType.FP8E4M3FN),
-                ("float8_e5m2", DataType.FP8E5M2),
-                ("float8_e8m0fnu", DataType.FP8E8M0),
-                ("float4_e2m1fn_x2", DataType.FP4E2M1X2),
-            ):
-                _td = getattr(torch, _torch_name, None)
-                if _td is not None:
-                    _TORCH_DTYPE_MAP[_td] = _pto_dt
-
-        except ImportError:
-            _TORCH_CACHE.append(None)
-    return _TORCH_CACHE[0]
-
-
-def _torch_dtype_to_pypto(torch_dtype: Any) -> DataType:
-    _get_torch()
-    if torch_dtype not in _TORCH_DTYPE_MAP:
-        raise TypeError(
-            f"Unsupported torch dtype {torch_dtype}. "
-            "Supported: float16, float32, bfloat16, int8/16/32/64, uint8, bool, "
-            "float8_e4m3fn/e5m2/e8m0fnu, float4_e2m1fn_x2 (where torch supports them)."
-        )
-    return _TORCH_DTYPE_MAP[torch_dtype]
-
-
 def _ptoas_available() -> bool:
     """Return True if the ptoas binary is available on this machine."""
     return find_ptoas_binary() is not None
-
-
-def _is_tensor(obj: Any) -> bool:
-    """Return True if obj is a torch.Tensor (without hard-importing torch)."""
-    torch = _get_torch()
-    if torch is None:
-        return False
-    return isinstance(obj, torch.Tensor)
-
-
-# Prefix for the dynamic symbols ``@pl.jit`` invents when a local tensor's
-# extent is only known at runtime. Reserved: user DSL code must not declare
-# ``pl.dynamic()`` symbols starting with it.
-_SYNTHESIZED_DYN_PREFIX = "_jitdyn_"
-
-
-def _synthesized_dyn_dim(owner: str, base: str, dim_idx: int) -> DynDim:
-    """Build the placeholder ``DynDim`` for an extent only known at runtime.
-
-    A local tensor sized by a runtime expression — ``pld.world_size()``,
-    ``pl.tensor.read(cfg, [0])``, arithmetic over a ``DynDim`` — has no static
-    extent to record. Rather than dropping the whole meta (which surfaces as
-    ``_build_params``' "missing inferred tensor metadata" the moment the local
-    crosses a dep call boundary), stamp a fresh symbol on that dim. The
-    generated program then declares it via ``pl.dynamic`` and the kernel binds
-    it from the actual argument's descriptor, exactly as a hand-written
-    ``@pl.program`` would.
-
-    The symbol is qualified by the function that owns the local. Two functions
-    each holding a runtime-sized local named ``tmp`` would otherwise land on one
-    name for unrelated extents. That is not *wrong* — a dynamic symbol carries no
-    cross-function equality constraint, and each function emits its own
-    "read dim k of the declaring argument" binding — but one name on two
-    unrelated tensors makes a dumped program much harder to read.
-
-    Args:
-        owner: Name of the function whose body declares the local
-        base: Name of the local the meta describes, for a readable symbol
-        dim_idx: Index of the unresolved dim within that local's shape
-
-    Returns:
-        A ``synthesized=True`` DynDim named ``_jitdyn_<owner>_<base>_d<dim_idx>``
-    """
-    name = f"{_SYNTHESIZED_DYN_PREFIX}{owner}_{base}_d{dim_idx}"
-    # ``static_bound=1`` matches the placeholder extent ``_signature_tensor_meta``
-    # uses for annotation-declared dynamic dims: the specialized program is
-    # extent-independent, so no concrete value is available or needed here.
-    return DynDim(name=name, literal=name, static_bound=1, synthesized=True)
-
-
-def _build_tensor_meta(
-    extents: Sequence[int],
-    dtype: DataType,
-    dyn_dims: dict[int, DynDim] | None = None,
-    layout: _ir.TensorLayout | None = None,
-) -> TensorMeta:
-    """Build a ``TensorMeta`` from per-dim extents and a resolved dtype.
-
-    ``dyn_dims`` maps ``dim_idx → DynDim`` for dims declared dynamic at this
-    parameter (via ``bind_dynamic`` or an annotation-embedded ``pl.dynamic()``).
-    The DynDim's ``static_bound`` is filled from the corresponding extent.
-    Shared by the torch-tensor path (``_extract_tensor_meta``, extent = the
-    real tensor dim) and the signature path (``JITFunction._bind_args_from_signature``,
-    extent = the static annotation dim or a placeholder for dynamic dims).
-
-    ``layout`` is the annotation's third slot. It never comes from a runtime
-    tensor — a torch tensor carries no PyPTO layout — so both paths read it
-    from the same place, the parameter's annotation.
-    """
-    dyn = dyn_dims or {}
-    shape: list[ShapeDim] = []
-    for i, d in enumerate(extents):
-        extent = int(d)
-        bound = dyn.get(i)
-        if bound is None:
-            shape.append(extent)
-        else:
-            shape.append(DynDim(name=bound.name, literal=bound.literal, static_bound=extent))
-    return TensorMeta(shape=tuple(shape), dtype=dtype, layout=layout)
-
-
-def _extract_tensor_meta(
-    tensor: Any,
-    dyn_dims: dict[int, DynDim] | None = None,
-    layout: _ir.TensorLayout | None = None,
-    expected_dtype: DataType | None = None,
-) -> TensorMeta:
-    """Extract TensorMeta from a torch.Tensor (shape/dtype only — no data read).
-
-    ``layout`` and ``expected_dtype`` come from the parameter's annotation, not
-    the tensor: torch has no notion of a PyPTO layout, and ``float4_e2m1fn_x2``
-    alone cannot distinguish logical ``pl.FP4`` (nibble IR, expand last dim) from
-    packed ``pl.FP4E2M1X2`` (carrier IR, no expand). ``expected_dtype`` is only
-    consulted for that FP4-family dual path; other annotations are ignored here.
-    """
-    torch_dtype = _torch_dtype_to_pypto(tensor.dtype)
-    extents = list(tensor.shape)
-
-    if torch_dtype == DataType.FP4E2M1X2 or (
-        expected_dtype is not None and expected_dtype in (DataType.FP4, DataType.FP4E2M1X2)
-    ):
-        if not extents:
-            raise TypeError("Packed torch.float4_e2m1fn_x2 tensors must have rank >= 1")
-        if extents[-1] <= 0:
-            raise TypeError(
-                "Packed torch.float4_e2m1fn_x2 tensors require a positive runtime x2 carrier last "
-                f"dimension; got shape {tuple(extents)}"
-            )
-
-    # expected_dtype is FP4-family only (see ``_param_dtypes``). Other annotations
-    # such as ``pl.INDEX`` are semantic IR types whose torch ABI is INT64; do not
-    # introduce a general annotation↔torch strict check here.
-    if expected_dtype is not None and expected_dtype == DataType.FP4:
-        if torch_dtype not in (DataType.FP4, DataType.FP4E2M1X2):
-            raise TypeError(
-                f"Parameter annotated pl.FP4 but got torch dtype mapped to {torch_dtype}; "
-                "pass torch.float4_e2m1fn_x2 or change the annotation"
-            )
-        # Legacy logical FP4 path: expand carrier → nibble extents at the API boundary.
-        extents[-1] *= 2
-        dtype = DataType.FP4
-    elif expected_dtype is not None and expected_dtype == DataType.FP4E2M1X2:
-        if torch_dtype not in (DataType.FP4, DataType.FP4E2M1X2):
-            raise TypeError(
-                f"Parameter annotated pl.FP4E2M1X2 but got torch dtype mapped to {torch_dtype}; "
-                "pass torch.float4_e2m1fn_x2 or change the annotation"
-            )
-        # Torch and IR both count packed x2 carriers for FP4E2M1X2; do not expand.
-        dtype = DataType.FP4E2M1X2
-    else:
-        # No FP4-family annotation (or bare pl.Tensor): keep the torch→IR default
-        # (packed FP4E2M1X2 for float4_e2m1fn_x2, no expand).
-        dtype = torch_dtype
-
-    return _build_tensor_meta(extents, dtype, dyn_dims, layout)
-
-
-def _resolve_annotation(annotation: Any, ann_ns: Mapping[str, Any] | None) -> Any:
-    """Resolve one parameter annotation, evaluating the string form if needed.
-
-    ``from __future__ import annotations`` in the *user's* module leaves every
-    annotation as a string; ``ann_ns`` (from ``func_name_lookup``) is the
-    namespace to evaluate it in.
-
-    Args:
-        annotation: Raw ``inspect.Parameter.annotation``
-        ann_ns: Namespace for string annotations, or None to leave them as-is
-
-    Returns:
-        The resolved annotation object, or the original string when it cannot
-        be evaluated
-    """
-    if not isinstance(annotation, str) or ann_ns is None:
-        return annotation
-    try:
-        # Trusted input: the kernel's own annotation source, evaluated in its
-        # own globals+closure namespace (same as Python would).
-        return eval(annotation, dict(ann_ns))  # noqa: S307
-    except Exception:  # noqa: BLE001 - leave as string; callers treat it as "cannot infer"
-        return annotation
-
-
-def _annotation_namespace(func: Any, sig: inspect.Signature) -> Mapping[str, Any] | None:
-    """Namespace for resolving ``func``'s string annotations, or None if unneeded."""
-    if any(isinstance(p.annotation, str) for n, p in sig.parameters.items() if n != "self"):
-        return func_name_lookup(func)
-    return None
-
-
-def _annotation_layout(annotation: Any, param_name: str, func_name: str) -> _ir.TensorLayout | None:
-    """Read the layout slot off an already-resolved tensor annotation.
-
-    ``pl.Tensor[[...], dtype, pl.NZ]`` evaluates to a ``Tensor`` instance whose
-    ``layout`` holds the third slot; the two-slot form leaves it None.
-
-    Args:
-        annotation: Resolved parameter annotation (any object — non-tensor
-            annotations simply carry no layout)
-        param_name: Parameter the annotation belongs to, for diagnostics
-        func_name: Enclosing kernel name, for diagnostics
-
-    Returns:
-        The annotated layout, or None when the annotation declares none
-
-    Raises:
-        TypeError: If the slot holds a ``pl.TensorView`` — specialization has
-            nowhere to carry it, and silently dropping it would mis-declare the
-            parameter
-    """
-    layout = getattr(annotation, "layout", None)
-    if layout is None or isinstance(layout, _ir.TensorLayout):
-        return layout
-    # ``Tensor.__getitem__`` routes any non-MemRef third element into ``layout``,
-    # so a pl.TensorView(...) lands here. TensorMeta has no field for it, and a
-    # dropped stride is silently wrong code — refuse instead. This is reachable
-    # from the DN rejection's own migration hint, so the message has to be plain.
-    raise TypeError(
-        f"@pl.jit function {func_name!r}: parameter {param_name!r} annotates a "
-        f"{type(layout).__name__} in its layout slot, which @pl.jit does not yet "
-        f"support — it would be dropped and the parameter compiled as ND. Use a "
-        f"plain layout (e.g. pl.MX_A_ZZ), or declare the kernel with @pl.function, "
-        f"which resolves the annotation directly."
-    )
-
-
-def _param_layouts(func: Any, func_name: str) -> dict[str, _ir.TensorLayout]:
-    """Map parameter name → annotated layout, for params that declare one.
-
-    The torch-argument path derives shape and dtype from the passed tensors, so
-    it never looks at annotations — but a layout has no runtime counterpart to
-    read, making the annotation its only source. This recovers it. Also used to
-    recover a dep function's own declarations, which no caller argument carries.
-
-    Args:
-        func: The Python function whose annotations to read
-        func_name: Name to use in diagnostics
-
-    Returns:
-        Layout per parameter name; parameters without one are absent
-    """
-    try:
-        sig = inspect.signature(func)
-    except (TypeError, ValueError):
-        return {}
-    ann_ns = _annotation_namespace(func, sig)
-
-    layouts: dict[str, _ir.TensorLayout] = {}
-    for name, param in sig.parameters.items():
-        if name == "self":
-            continue
-        layout = _annotation_layout(_resolve_annotation(param.annotation, ann_ns), name, func_name)
-        if layout is not None:
-            layouts[name] = layout
-    return layouts
-
-
-def _param_dtypes(func: Any) -> dict[str, DataType]:
-    """Map parameter name → annotated FP4-family dtype, for shaped tensor params.
-
-    Used by the torch-argument path so ``pl.FP4`` vs ``pl.FP4E2M1X2`` can select
-    the expand / no-expand ABI for ``torch.float4_e2m1fn_x2``. Non-FP4 annotations
-    (e.g. ``pl.INDEX``) are omitted: they are not needed for that dual-path and
-    must not drive a general torch↔annotation dtype check.
-    """
-    try:
-        sig = inspect.signature(func)
-    except (TypeError, ValueError):
-        return {}
-    ann_ns = _annotation_namespace(func, sig)
-
-    dtypes: dict[str, DataType] = {}
-    for name, param in sig.parameters.items():
-        if name == "self":
-            continue
-        annotation = _resolve_annotation(param.annotation, ann_ns)
-        dtype = getattr(annotation, "dtype", None)
-        if isinstance(dtype, DataType) and dtype in (DataType.FP4, DataType.FP4E2M1X2):
-            dtypes[name] = dtype
-    return dtypes
-
-
-def _constexpr_params(func: Any) -> list[str]:
-    """Parameter names annotated ``pl.constexpr``, in declaration order.
-
-    Constexpr-ness lives only in the annotation: the call site passes an
-    ordinary Python value, and nothing about that value says whether the kernel
-    wants it folded or dispatched. This recovers the declaration, exactly as
-    :func:`_param_layouts` recovers a layout the passed tensor cannot carry.
-
-    Order is preserved so diagnostics list parameters the way the signature
-    does.
-
-    Args:
-        func: The Python function whose annotations to read
-
-    Returns:
-        Constexpr parameter names; every other parameter is absent
-    """
-    from pypto.language.typing.constexpr import ConstexprMarker  # noqa: PLC0415
-
-    try:
-        sig = inspect.signature(func)
-    except (TypeError, ValueError):
-        return []
-    ann_ns = _annotation_namespace(func, sig)
-
-    return [
-        name
-        for name, param in sig.parameters.items()
-        if name != "self" and isinstance(_resolve_annotation(param.annotation, ann_ns), ConstexprMarker)
-    ]
 
 
 def _request_source_hash(source_hash: str, constexpr_records: Sequence[tuple[Any, ...]]) -> str:
@@ -520,1424 +176,6 @@ def _request_source_hash(source_hash: str, constexpr_records: Sequence[tuple[Any
     return compute_source_hash([source_hash, json.dumps(list(constexpr_records), separators=(",", ":"))])
 
 
-def _resolve_constexpr_value(func_name: str, name: str, value: Any) -> str:
-    """Render one constexpr argument into the source text it folds to.
-
-    The rendered text *is* the value's identity: it is what reaches the
-    generated program and what :meth:`JITFunction._get_source_hash` keys on, so
-    hashing it keeps the compilation key and the emitted code from drifting
-    apart. This is the same rule a module-level constant already follows.
-
-    Args:
-        func_name: Kernel name, for diagnostics
-        name: Parameter name
-        value: The value bound to it at this call site
-
-    Returns:
-        The generated-source text this value folds to
-
-    Raises:
-        TypeError: if the specializer cannot render @p value into source.
-    """
-    from .specializer import constant_source  # noqa: PLC0415
-
-    rendered = constant_source(value)
-    if rendered is None:
-        raise TypeError(
-            f"@pl.jit function '{func_name}': constexpr parameter '{name}' got "
-            f"{value!r}, which has no source form the specializer can fold. A "
-            f"'pl.constexpr' value must be an int, float, bool, str, a pl dtype, an "
-            f"enum member such as pl.Mem.Vec, or a list of those. Annotate '{name}' "
-            f"as 'pl.Scalar[dtype]' if it should instead be a runtime value."
-        )
-    return rendered
-
-
-def _signature_tensor_meta(
-    annotation: Any,
-    dtype: DataType,
-    dyn_for_param: dict[int, DynDim],
-    dynvar_cls: type,
-    param_name: str = "",
-    func_name: str = "",
-) -> TensorMeta:
-    """Build TensorMeta from a shaped ``pl.Tensor[[...], dtype]`` annotation.
-
-    Static dims use the annotation integer; dynamic dims (``pl.dynamic`` /
-    ``bind_dynamic``) get a placeholder extent because the specialized program
-    remains extent-independent. ``dynvar_cls`` is the lazily-imported ``DynVar``
-    type. ``param_name`` / ``func_name`` only feed diagnostics.
-    """
-    shape = annotation.shape
-    extents = [
-        1 if (i in dyn_for_param or isinstance(dim, dynvar_cls)) else int(dim) for i, dim in enumerate(shape)
-    ]
-    # Record annotation-only DynVars not already bound via bind_dynamic.
-    dyn_dims = dict(dyn_for_param)
-    for i, dim in enumerate(shape):
-        if isinstance(dim, dynvar_cls) and i not in dyn_dims:
-            dyn_dims[i] = DynDim(name=dim.name, literal=dim.name, static_bound=0)
-    layout = _annotation_layout(annotation, param_name, func_name)
-    return _build_tensor_meta(extents, dtype, dyn_dims, layout)
-
-
-def _signature_constexpr_value(
-    func_name: str,
-    name: str,
-    param: inspect.Parameter,
-    kwargs: dict[str, Any],
-) -> Any:
-    """Resolve a constexpr parameter's value in annotation-driven signature mode.
-
-    Unlike a scalar, a constexpr parameter has no runtime slot to fall back on:
-    the value *is* what gets compiled, so one must be supplied here. It comes
-    from ``kwargs`` or the signature default.
-
-    Args:
-        func_name: Kernel name, for diagnostics
-        name: Parameter name
-        param: The ``inspect.Parameter``, consulted for its default
-        kwargs: Keyword arguments passed to ``compile()`` / ``lower()``
-
-    Returns:
-        The value to fold into the artifact
-
-    Raises:
-        TypeError: if the parameter has neither a keyword value nor a default.
-    """
-    if name in kwargs:
-        return kwargs[name]
-    if param.default is not inspect.Parameter.empty:
-        return param.default
-    raise TypeError(
-        f"@pl.jit function '{func_name}': constexpr parameter '{name}' has no value. Its "
-        f"value is resolved at compile time, so it cannot be left to dispatch — pass it as "
-        f"a keyword, e.g. {func_name}.compile({name}=...), or give it a signature default. "
-        f"Annotate '{name}' as 'pl.Scalar[dtype]' instead to make it a runtime value."
-    )
-
-
-def _check_signature_scalar_value(
-    func_name: str,
-    name: str,
-    param: inspect.Parameter,
-    kwargs: dict[str, Any],
-) -> None:
-    """Validate the value a scalar parameter was given in signature mode.
-
-    A scalar parameter is a runtime value, so signature mode needs no value for
-    it and any value supplied is inert. One is still accepted rather than
-    rejected: a signature default (``value: pl.Scalar[pl.FP32] = 3.0``) is
-    legitimate, and refusing a literal here would make signature mode disagree
-    with a direct call, which takes the same literal and dispatches it.
-
-    An explicit keyword is the one form that used to mean "specialize this
-    value", so it warns rather than changing meaning silently.
-
-    Args:
-        func_name: Kernel name, for diagnostics
-        name: Parameter name
-        param: The ``inspect.Parameter``, consulted for its default
-        kwargs: Keyword arguments passed to ``compile()`` / ``lower()``
-
-    Raises:
-        TypeError: if the supplied value is neither a number nor ``pl.RUNTIME``.
-    """
-    from pypto.language.typing.scalar import RUNTIME  # noqa: PLC0415
-
-    if name in kwargs:
-        value = kwargs[name]
-        explicit_keyword = True
-    elif param.default is not inspect.Parameter.empty:
-        value = param.default
-        explicit_keyword = False
-    else:
-        return
-
-    if value is RUNTIME:
-        return
-    if not isinstance(value, (int, float, bool)):
-        raise TypeError(
-            f"@pl.jit function '{func_name}': scalar parameter '{name}' must be an int/float/bool "
-            f"or pl.RUNTIME, got {type(value).__name__}."
-        )
-    if explicit_keyword:
-        # The message, not the reported line, carries the identification: it
-        # names the kernel, the parameter and the value, so Python's
-        # (text, category, lineno) dedup still emits one warning per affected
-        # call form. Walking out to the user's frame is not available here —
-        # ``compile()`` reaches this through a ``contextlib`` decorator, so the
-        # first non-PyPTO frame is stdlib rather than user code.
-        warnings.warn(
-            f"@pl.jit function '{func_name}': '{name}' is a scalar parameter, so "
-            f"{func_name}.compile({name}={value!r}) no longer folds that value into the "
-            f"artifact — the parameter stays a runtime value whose value arrives at dispatch. "
-            f"Drop the keyword; to compile against a fixed constant, read it from a "
-            f"module-level or closure name in the body instead of taking it as a parameter.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-
-
-# ---------------------------------------------------------------------------
-# AST helpers
-# ---------------------------------------------------------------------------
-
-
-@functools.lru_cache(maxsize=512)
-def _get_func_def(func: Any) -> ast.FunctionDef:
-    """Parse func source and return its FunctionDef node.
-
-    Memoised on ``func`` identity: ``inspect.getsource`` + ``ast.parse`` are
-    expensive and called repeatedly per JIT invocation (dep discovery, call-site
-    extraction, dynamic-dim scan, local-meta inference) for the same functions.
-    The returned node is shared across callers, so callers MUST treat it as
-    read-only — every in-tree consumer only walks/reads it.
-
-    Raises:
-        OSError: If the source code cannot be retrieved (e.g. interactive REPL,
-            Jupyter notebook, or exec/eval-generated functions).
-    """
-    try:
-        src = textwrap.dedent(inspect.getsource(func))
-    except OSError as e:
-        raise OSError(
-            f"@pl.jit cannot retrieve source code for '{func.__name__}'. "
-            "Source code must be available on disk. "
-            "Interactive shells, Jupyter notebooks, and exec/eval-generated "
-            f"functions are not supported. (Original error: {e})"
-        ) from e
-    tree = ast.parse(src)
-    func_def = next(
-        (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == func.__name__),
-        None,
-    )
-    if func_def is None:
-        raise OSError(
-            f"@pl.jit could not locate function definition '{func.__name__}' "
-            "in its own source file. This may happen with heavily wrapped functions."
-        )
-    return func_def
-
-
-@functools.lru_cache(maxsize=512)
-def _collect_all_called_names(func_def: ast.FunctionDef) -> tuple[str, ...]:
-    """Cache call names from the immutable AST; resolve their bindings per call."""
-    names: list[str] = []
-    seen: set[str] = set()
-    for node in ast.walk(func_def):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            name = node.func.id
-            if name not in seen:
-                names.append(name)
-                seen.add(name)
-    return tuple(names)
-
-
-def _collect_bind_dynamic_bindings(
-    func_def: ast.FunctionDef,
-    param_names: set[str],
-) -> dict[tuple[str, int], str]:
-    """Scan ``param.bind_dynamic(dim, dynvar_var)`` calls.
-
-    Returns ``(param_name, dim_idx) → dynvar_variable_name``.
-    """
-    result: dict[tuple[str, int], str] = {}
-    for node in ast.walk(func_def):
-        if not isinstance(node, ast.Expr):
-            continue
-        call = node.value
-        if not isinstance(call, ast.Call):
-            continue
-        fn = call.func
-        if not (
-            isinstance(fn, ast.Attribute)
-            and fn.attr == "bind_dynamic"
-            and isinstance(fn.value, ast.Name)
-            and fn.value.id in param_names
-        ):
-            continue
-        if len(call.args) < 2:
-            continue
-        dim_node, dv_node = call.args[0], call.args[1]
-        if (
-            isinstance(dim_node, ast.Constant)
-            and isinstance(dim_node.value, int)
-            and isinstance(dv_node, ast.Name)
-        ):
-            result[(fn.value.id, dim_node.value)] = dv_node.id
-    return result
-
-
-@functools.lru_cache(maxsize=512)
-def _build_dyndim_map_for_func(
-    func: Any,
-    param_names: tuple[str, ...],
-) -> dict[str, dict[int, DynDim]]:
-    """For each tensor param of ``func``, return ``dim_idx → DynDim``.
-
-    Unions the three sources of "this dim is dynamic" declarations:
-
-    1. ``param.bind_dynamic(dim, dynvar_var)`` — gives both ``(param, dim)``
-       and the dynvar Python variable name.
-    2. Annotation-embedded ``pl.dynamic()`` (``pl.Tensor[[M, …], …]``) —
-       gives the same info; bind_dynamic takes precedence on overlap.
-    3. ``M = pl.dynamic("M_literal")`` body assignment — maps each dynvar
-       variable name to its ``pl.dynamic()`` string literal (these usually
-       match but can differ, e.g. ``rows = pl.dynamic("M")``).
-
-    ``DynDim.static_bound`` is filled with ``0`` here as a placeholder; the
-    real per-call extent is injected by ``_extract_tensor_meta`` from the
-    actual ``torch.Tensor`` argument.
-    """
-    func_def = _get_func_def(func)
-    pset = set(param_names)
-    bd_bindings = _collect_bind_dynamic_bindings(func_def, pset)
-    _, ann_bindings, ann_literals = _collect_annotation_dynamic_dims(func, pset)
-    dyn_literals = _collect_dynvar_names(func_def)
-
-    out: dict[str, dict[int, DynDim]] = {}
-
-    def _literal_for(dv_name: str) -> str:
-        return dyn_literals.get(dv_name) or ann_literals.get(dv_name, dv_name)
-
-    # bind_dynamic source (authoritative when present)
-    for (p, i), dv_name in bd_bindings.items():
-        out.setdefault(p, {})[i] = DynDim(name=dv_name, literal=_literal_for(dv_name), static_bound=0)
-
-    # annotation source fills dims not covered by bind_dynamic
-    for key, dv_name in ann_bindings.items():
-        p, idx_str = key.rsplit("__", 1)
-        i = int(idx_str)
-        per_param = out.setdefault(p, {})
-        if i not in per_param:
-            per_param[i] = DynDim(name=dv_name, literal=_literal_for(dv_name), static_bound=0)
-    return out
-
-
-def _scan_dynamic_dims(func: Any, param_names: list[str]) -> set[tuple[str, int]]:
-    """Return dynamic ``(param, dim)`` pairs declared in ``func`` (union of all sources)."""
-    dyn_map = _build_dyndim_map_for_func(func, tuple(param_names))
-    return {(p, i) for p, dims in dyn_map.items() for i in dims}
-
-
-def _compute_per_func_dyndim_maps(
-    entry_func: Any,
-    entry_param_names: list[str],
-    deps: list[Any],
-    callers_by_dep_id: dict[int, list[tuple[Any, str]]],
-    call_args_cache: dict[tuple[int, str], list[tuple[str | None, str | _SlicedArg | None]] | None],
-) -> dict[int, dict[str, dict[int, DynDim]]]:
-    """Per JIT function in the dep graph, return ``param → dim_idx → DynDim``.
-
-    Each function's map starts from its own declarations
-    (``_build_dyndim_map_for_func``) and is augmented leaf-first with
-    DynDim entries cascaded from every dep it calls: if a dep param
-    ``a.dim=0`` is dynamic and the caller passes its arg ``x`` to that
-    param, then ``x.dim=0`` is marked dynamic at the caller too. This
-    keeps the entry's cache key DynDim-aware even when the entry itself
-    has no ``bind_dynamic`` or annotation dynvar.
-
-    The dep's own declarations take precedence at the caller — caller
-    bindings only fill dims the caller didn't already specify.
-    """
-    out: dict[int, dict[str, dict[int, DynDim]]] = {
-        id(entry_func): {
-            p: dict(dims)
-            for p, dims in _build_dyndim_map_for_func(entry_func, tuple(entry_param_names)).items()
-        }
-    }
-    for dep in deps:
-        out[id(dep._func)] = {
-            p: dict(dims)
-            for p, dims in _build_dyndim_map_for_func(dep._func, tuple(dep._param_names())).items()
-        }
-
-    # Leaf-first cascade: a dep's dynamic dim flows up to every recorded caller's arg.
-    for dep in deps:
-        dep_map = out[id(dep._func)]
-        if not dep_map:
-            continue
-        for caller_func, call_name in callers_by_dep_id.get(id(dep._func), ()):
-            call_args = call_args_cache.get((id(caller_func), call_name))
-            if call_args is None:
-                continue
-            param_mapping = _build_param_mapping(dep._param_names(), call_args)
-            caller_map = out.get(id(caller_func))
-            if caller_map is None:
-                continue
-            for dep_param, dim_to_dyn in dep_map.items():
-                caller_arg = param_mapping.get(dep_param)
-                # A per-rank sliced arg (x[r]) is keyed by a _SlicedArg, not a
-                # caller variable name; DynDim does not flow through the dropped
-                # leading dim, so skip it here.
-                if caller_arg is None or isinstance(caller_arg, _SlicedArg):
-                    continue
-                target = caller_map.setdefault(caller_arg, {})
-                for i, dyn in dim_to_dyn.items():
-                    target.setdefault(i, dyn)
-    return out
-
-
-def _build_dynvar_anchor_index(
-    seed_meta: dict[str, TensorMeta],
-) -> dict[str, list[tuple[str, int]]]:
-    """Inverse map ``DynVar name → list of (param, dim_idx) anchor sites``.
-
-    Lets ``[M, HIDDEN]`` (where ``M`` is a DynVar bound to a seeded param's
-    dim) resolve via ``_extract_local_tensor_metas`` to the parent dim's
-    ``DynDim``.
-    """
-    anchors: dict[str, list[tuple[str, int]]] = {}
-    for pname, meta in seed_meta.items():
-        for i, dim in enumerate(meta.shape):
-            if isinstance(dim, DynDim):
-                anchors.setdefault(dim.name, []).append((pname, i))
-    return anchors
-
-
-class _DepBinding(NamedTuple):
-    """A JIT dep together with the name its caller's source calls it by.
-
-    The two differ whenever the caller reaches the dep through a rebinding —
-    ``from mod import kernel as kern``, or a module-level ``kern = kernel``.
-    Anything that has to *find the call site* (argument extraction, ``Out``
-    param propagation, the ``self.<dep>(...)`` rewrite) must key on
-    ``call_name``; anything that names the *function* (the generated
-    ``@pl.function``, diagnostics, the source hash) keys on ``dep.__name__``.
-    """
-
-    call_name: str
-    dep: JITFunction
-
-
-@functools.lru_cache(maxsize=512)
-def _body_local_names(func: Any) -> set[str]:
-    """Names a body binds locally: its parameters and every assignment target.
-
-    A local shadows a same-named module or closure binding, so anything that
-    folds a free name must consult this first. The specializer applies the same
-    rule through ``_BodyTransformer._used_names``; keeping one definition here
-    is what stops a folded value and the emitted source from disagreeing.
-    """
-    definition = _get_func_def(func)
-    local_names = {arg.arg for arg in ast.walk(definition.args) if isinstance(arg, ast.arg)}
-    local_names.update(
-        node.id
-        for node in ast.walk(definition)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-    )
-    return local_names
-
-
-def _constant_dependency_names(func: Any) -> tuple[str, ...]:
-    """Find names that can supply folded constants, excluding body locals.
-
-    Match the specializer's parameter/Store-target shadowing rules. Annotation
-    names resolve in the defining namespace independently of body locals.
-    Decorators and defaults are already evaluated when the function is defined.
-    """
-    definition = _get_func_def(func)
-    local_names = _body_local_names(func)
-    names = {
-        node.id
-        for statement in definition.body
-        for node in ast.walk(statement)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in local_names
-    }
-    annotations = [arg.annotation for arg in ast.walk(definition.args) if isinstance(arg, ast.arg)]
-    annotations.append(definition.returns)
-    for annotation in annotations:
-        if annotation is None:
-            continue
-        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
-            try:
-                annotation = ast.parse(annotation.value, mode="eval")
-            except SyntaxError:
-                continue
-        names.update(node.id for node in ast.walk(annotation) if isinstance(node, ast.Name))
-    return tuple(sorted(names))
-
-
-def _scan_dep_io(
-    func: Any, caller_func_type: str = "orchestration"
-) -> dict[str, tuple[list[str], list[str]]]:
-    """Return ``call_name → (param_names, output_param_names)`` for every @pl.jit
-    dep called from ``func``'s body.
-
-    Keyed by the name the body *calls* the dep by, so an aliased import
-    (``from mod import kernel as kern``) still matches the ``ast.Name`` at the
-    call site.
-
-    Used by ``_extract_local_tensor_metas`` to propagate metas through
-    ``v1, ..., vk = dep(args)`` assignments (each ``vi`` inherits the meta of
-    the caller arg bound to the i-th output-like parameter). A dep with no
-    output-like params is still recorded: ``_dep_return_metas`` needs
-    ``param_names`` to bind the call site's args when it descends into the
-    callee's body.
-
-    ``output_param_names`` covers both ``pl.Out[...]`` and ``pl.InOut[...]``
-    params — a caller can capture either from ``v = dep(...)`` — and is kept in
-    declaration order so it stays aligned with the callee's return order (the
-    positional target<->param zip in ``_dep_out_metas``).
-
-    ``caller_func_type`` mirrors ``_discover_deps``'s gating: a host
-    orchestrator also admits ``orchestration`` deps (its chip orchestrators).
-    """
-    out: dict[str, tuple[list[str], list[str]]] = {}
-    for call_name, dep in _discover_dep_bindings(func, caller_func_type):
-        try:
-            out_params, inout_params, _, _, _ = _classify_params(_get_func_def(dep._func))
-        except OSError:
-            continue
-        param_names = dep._param_names()
-        output_set = set(out_params) | set(inout_params)
-        output_params = [p for p in param_names if p in output_set]
-        out[call_name] = (param_names, output_params)
-    return out
-
-
-class _DepScan(NamedTuple):
-    """Everything the local-meta walk needs to know about one caller's deps.
-
-    ``io`` and ``funcs`` are both keyed by the name the caller's *source*
-    calls the dep by (see :class:`_DepBinding`). ``seen`` holds the ``id()`` of
-    every Python function already on the extraction stack, so the recursive
-    descent :func:`_dep_return_metas` performs cannot loop. ``constexpr`` and
-    ``scope`` are the caller's own ``pl.constexpr`` binding and namespace, from
-    which that descent resolves the binding each call site gives its callee.
-    """
-
-    io: dict[str, tuple[list[str], list[str]]]
-    funcs: dict[str, JITFunction]
-    seen: frozenset[int]
-    constexpr: Mapping[str, str]
-    scope: _StaticScope
-
-
-def _target_names(target: ast.expr) -> list[str]:
-    """Return the bound names of ``v = ...`` / ``v1, ..., vk = ...``.
-
-    Empty for any other target shape (a subscript, an attribute, a nested
-    unpack) — those are not local tensor rebindings this extractor models.
-    """
-    if isinstance(target, ast.Name):
-        return [target.id]
-    if isinstance(target, ast.Tuple) and all(isinstance(e, ast.Name) for e in target.elts):
-        return [e.id for e in target.elts if isinstance(e, ast.Name)]
-    return []
-
-
-def _return_element_names(func_def: ast.FunctionDef) -> list[str]:
-    """Return the names a function's first value-carrying ``return`` hands back.
-
-    ``return a, b`` → ``["a", "b"]``; ``return a`` → ``["a"]``. An element that
-    is not a bare ``Name`` (a call, a subscript, a literal) yields ``""`` so the
-    positional alignment with the caller's targets survives — the empty name
-    simply resolves to no meta.
-    """
-    for node in ast.walk(func_def):
-        if not (isinstance(node, ast.Return) and node.value is not None):
-            continue
-        elts = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
-        return [e.id if isinstance(e, ast.Name) else "" for e in elts]
-    return []
-
-
-def _dep_out_metas(
-    call: ast.Call,
-    dep_name: str,
-    target: ast.expr,
-    deps: _DepScan,
-    local: dict[str, TensorMeta],
-) -> dict[str, TensorMeta]:
-    """For ``v1, ..., vk = dep(args)`` where ``dep`` has ``k`` ``Out`` params,
-    return each ``vi``'s meta from the caller arg passed to the matching ``Out``
-    parameter.
-
-    Mapping handles both positional and keyword args. No-op when the dep has
-    no ``Out`` params or when target/arity don't match — ``_dep_return_metas``
-    then covers the callee-allocated case.
-    """
-    dep_params, out_params = deps.io[dep_name]
-    names = _target_names(target)
-    if not names or not out_params or len(names) != len(out_params):
-        return {}
-    mapping: dict[str, str | None] = {}
-    for i, arg in enumerate(call.args):
-        if i < len(dep_params):
-            mapping[dep_params[i]] = arg.id if isinstance(arg, ast.Name) else None
-    for kw in call.keywords:
-        if kw.arg is not None:
-            mapping[kw.arg] = kw.value.id if isinstance(kw.value, ast.Name) else None
-    result: dict[str, TensorMeta] = {}
-    for vname, out_param in zip(names, out_params, strict=True):
-        caller_arg = mapping.get(out_param)
-        if caller_arg is not None and caller_arg in local:
-            result[vname] = local[caller_arg]
-    return result
-
-
-class _DepReturn(NamedTuple):
-    """What descending into a callee's ``return`` statement established.
-
-    ``metas`` are the targets the descent typed. ``stale`` are the targets it
-    proved it *cannot* type: the callee returns a named local its own extractor
-    declined, so whatever the caller knew about that name before the call no
-    longer describes it. Both are empty when the descent did not happen at all,
-    which leaves the caller's pre-call fallback in charge.
-    """
-
-    metas: dict[str, TensorMeta]
-    stale: frozenset[str]
-
-
-_DEP_RETURN_DECLINED = _DepReturn({}, frozenset())
-
-
-def _dep_return_metas(
-    call: ast.Call,
-    dep_name: str,
-    target: ast.expr,
-    deps: _DepScan,
-    local: dict[str, TensorMeta],
-) -> _DepReturn:
-    """For ``v1, ..., vk = dep(args)`` where ``dep`` returns tensors it created
-    itself, resolve each ``vi`` from the callee's own ``return`` statement.
-
-    ``_dep_out_metas`` covers the in-place convention, where every returned
-    tensor is also an ``Out`` parameter the *caller* allocated, so its meta is
-    already in the caller's pool. A helper may instead ``pl.create_tensor`` its
-    results and hand them back — the classic ``a, b = make_pair(x)`` inline
-    preparation step — and then the shape and dtype exist only inside the
-    callee. Re-run the extractor over the callee's body, seeded with the params
-    this call site binds, and read the returned names' metas off that.
-
-    A returned element that is a *named* callee local the descent could not type
-    comes back in ``stale`` rather than silently absent. The caller would
-    otherwise keep the meta the target carried before the call — demonstrably
-    the wrong tensor, since the callee rebinds it — and hand that shape to the
-    next dep. An element that is not a bare ``Name`` (a call, a literal)
-    establishes nothing either way and is simply left out.
-
-    Returns :data:`_DEP_RETURN_DECLINED` when the callee's source is
-    unavailable, its return arity doesn't match the target, or it is already on
-    the extraction stack.
-    """
-    dep = deps.funcs.get(dep_name)
-    names = _target_names(target)
-    if dep is None or not names or id(dep._func) in deps.seen:
-        return _DEP_RETURN_DECLINED
-    try:
-        ret_names = _return_element_names(_get_func_def(dep._func))
-    except OSError:
-        return _DEP_RETURN_DECLINED
-    if len(ret_names) != len(names):
-        return _DEP_RETURN_DECLINED
-    dep_params, _ = deps.io[dep_name]
-    seed_meta: dict[str, TensorMeta] = {}
-    for dep_param, caller_arg in _build_param_mapping(dep_params, _call_arg_refs(call)).items():
-        # A ``_SlicedArg`` (``chip_orch(x[r], ...)``) seeds nothing: that
-        # per-rank dispatch form returns through ``Out`` params, so the
-        # descent below never needs the sliced param's meta.
-        if not isinstance(caller_arg, str):
-            continue
-        if caller_arg in local:
-            seed_meta[dep_param] = local[caller_arg]
-    callee_metas = _extract_local_tensor_metas(
-        dep._func,
-        seed_meta=seed_meta,
-        caller_func_type=dep._func_type,
-        dep_seen=deps.seen,
-        constexpr_values=_call_site_constexpr(dep, call, deps),
-    )
-    resolved = {v: callee_metas[r] for v, r in zip(names, ret_names, strict=True) if r in callee_metas}
-    stale = {v for v, r in zip(names, ret_names, strict=True) if r and r not in callee_metas}
-    return _DepReturn(resolved, frozenset(stale))
-
-
-def _call_site_constexpr(dep: JITFunction, call: ast.Call, deps: _DepScan) -> dict[str, str]:
-    """The ``pl.constexpr`` binding ``call`` gives ``dep``; empty when there is none.
-
-    A call site that cannot bind is reported, by name, when the variant plan
-    resolves it for compilation. This descent only reads metadata, so it binds
-    nothing rather than raising first with less context.
-    """
-    constexpr_names = _constexpr_params(dep._func)
-    if not constexpr_names:
-        return {}
-    try:
-        return _resolve_call_site_constexpr(
-            dep.__name__,
-            (constexpr_names, dep._param_names()),
-            call,
-            "<caller>",
-            deps.constexpr,
-            deps.scope.namespace,
-            deps.scope.shadowed,
-        )
-    except TypeError:
-        return {}
-
-
-def _dep_out_metas_or_return(
-    call: ast.Call,
-    dep_name: str,
-    target: ast.expr,
-    deps: _DepScan,
-    local: dict[str, TensorMeta],
-) -> _DepReturn:
-    """Resolve one ``v1, ..., vk = dep(args)`` target, ``Out`` convention first.
-
-    The ``Out`` rule needs nothing but the caller's own pool, and where both
-    rules apply they agree — a returned ``Out`` param resolves to the same
-    caller buffer either way — so it wins and never marks a target stale.
-    """
-    out_metas = _dep_out_metas(call, dep_name, target, deps, local)
-    if out_metas:
-        return _DepReturn(out_metas, frozenset())
-    return _dep_return_metas(call, dep_name, target, deps, local)
-
-
-def _apply_dep_return(local: dict[str, TensorMeta], dep_return: _DepReturn) -> None:
-    """Fold one dep-call target's resolution into the source-ordered pool.
-
-    Resolved names land; names the descent proved stale are dropped, so the
-    caller's pre-call fallback cannot hand a replaced tensor's shape onward.
-    """
-    local.update(dep_return.metas)
-    for name in dep_return.stale:
-        local.pop(name, None)
-
-
-def _fold_int_arith(op: ast.operator, lhs: int, rhs: int) -> int | None:
-    """Fold a binary arithmetic op over two Python ints, or return None.
-
-    Used by ``_extract_local_tensor_metas._resolve_shape_elt`` to keep the
-    shape-element resolver under the per-function branch limit. Anything
-    involving a ``DynDim`` operand is rejected upstream — this helper
-    only sees ``int·int``.
-    """
-    if isinstance(op, ast.Add):
-        return lhs + rhs
-    if isinstance(op, ast.Sub):
-        return lhs - rhs
-    if isinstance(op, ast.Mult):
-        return lhs * rhs
-    if isinstance(op, ast.FloorDiv) and rhs != 0:
-        return lhs // rhs
-    if isinstance(op, ast.Mod) and rhs != 0:
-        return lhs % rhs
-    if isinstance(op, ast.Pow) and rhs >= 0:
-        return lhs**rhs
-    return None
-
-
-def _subscript_slice_meta(
-    sub: ast.Subscript,
-    local: dict[str, TensorMeta],
-    resolve_int: Callable[[ast.expr], int | None],
-) -> TensorMeta | None:
-    """Infer the ``TensorMeta`` of ``var = src[a:b, i, ...]`` subscript-slice sugar.
-
-    The documented equivalent of ``pl.slice`` (see ``_extract_local_tensor_metas``
-    form 2): dtype is inherited from ``src``; each slice dim resolves to
-    ``stop - start`` (``start`` defaults to 0), and an open upper bound ``a:``
-    resolves to ``parent_dim - start`` — mirroring the parser's
-    ``_build_subscript_slice_args``. A dim falls back to the parent extent when
-    its bounds aren't static — a ``DynDim`` parent flows through transparently
-    that way; a scalar index drops its dim (numpy-style rank reduction); dims
-    past the supplied indices are implicit ``:`` and keep the parent extent.
-    Returns ``None`` (skipped, leaving the clear ``_build_params`` error) when
-    ``src`` is unknown, a step slice is used, or the index count exceeds
-    ``src``'s rank.
-    """
-    src = sub.value
-    if not isinstance(src, ast.Name) or src.id not in local:
-        return None
-    src_meta = local[src.id]
-    slc = sub.slice
-    indices = list(slc.elts) if isinstance(slc, ast.Tuple) else [slc]
-    if len(indices) > len(src_meta.shape):
-        return None
-    dims: list[ShapeDim] = []
-    for dim_idx, idx in enumerate(indices):
-        if not isinstance(idx, ast.Slice):
-            continue  # scalar index → rank-reducing, dim dropped
-        if idx.step is not None:
-            return None
-        start = 0 if idx.lower is None else resolve_int(idx.lower)
-        parent = src_meta.shape[dim_idx]
-        if idx.upper is None:
-            # Open upper bound ``a:`` — the parser bounds it at ``parent - start``
-            # (see ``_build_subscript_slice_args``), so mirror that here instead
-            # of falling back to the full parent extent for a nonzero ``start``.
-            extent = parent - start if isinstance(parent, int) and isinstance(start, int) else None
-        else:
-            stop = resolve_int(idx.upper)
-            extent = stop - start if isinstance(start, int) and isinstance(stop, int) else None
-        dims.append(extent if extent is not None else parent)
-    dims.extend(src_meta.shape[len(indices) :])  # trailing implicit ``:``
-    return TensorMeta(shape=tuple(dims), dtype=src_meta.dtype, layout=src_meta.layout)
-
-
-def _call_operand(call: ast.Call, index: int | None, name: str) -> ast.expr | None:
-    """The argument ``call`` binds to parameter ``name``.
-
-    Args:
-        call: The operator call
-        index: The parameter's positional slot, or None when it is keyword-only
-        name: The parameter's keyword name
-
-    Returns:
-        The argument expression, or None when the call does not supply it
-    """
-    if index is not None and len(call.args) > index:
-        return call.args[index]
-    return next((kw.value for kw in call.keywords if kw.arg == name), None)
-
-
-def _shape_attr_source(node: ast.expr) -> str | None:
-    """The tensor name ``node`` reads the shape of (``src.shape`` → ``"src"``), or None."""
-    if isinstance(node, ast.Attribute) and node.attr == "shape" and isinstance(node.value, ast.Name):
-        return node.value.id
-    return None
-
-
-def _extract_dim_alias(value: ast.expr | None) -> tuple[str, int] | None:
-    """Return the source and axis for ``pl.tensor.dim(source, axis)`` or ``source.shape[axis]``.
-
-    The specializer folds ``source.shape[axis]`` to the same dim ``pl.tensor.dim``
-    names — the static extent, or ``pl.tensor.dim(source, axis)`` when dynamic.
-    """
-    if isinstance(value, ast.Subscript):
-        src = _shape_attr_source(value.value)
-        axis = value.slice
-        if src is not None and isinstance(axis, ast.Constant) and isinstance(axis.value, int):
-            return src, axis.value
-        return None
-    if not isinstance(value, ast.Call):
-        return None
-    fn = value.func
-    if not (
-        isinstance(fn, ast.Attribute)
-        and fn.attr == "dim"
-        and isinstance(fn.value, ast.Attribute)
-        and fn.value.attr == "tensor"
-        and isinstance(fn.value.value, ast.Name)
-        and fn.value.value.id == "pl"
-        and len(value.args) >= 2
-    ):
-        return None
-    src_arg, dim_arg = value.args[0], value.args[1]
-    if isinstance(src_arg, ast.Name) and isinstance(dim_arg, ast.Constant) and isinstance(dim_arg.value, int):
-        return src_arg.id, dim_arg.value
-    return None
-
-
-def _alias_dim(alias: tuple[str, int] | None, local: Mapping[str, TensorMeta]) -> ShapeDim | None:
-    """Dim ``k`` of tensor ``P`` for a ``(P, k)`` dim alias, or None when ``P`` is untracked."""
-    if alias is None:
-        return None
-    src, axis = alias
-    src_meta = local.get(src)
-    return src_meta.shape[axis] if src_meta is not None and axis < len(src_meta.shape) else None
-
-
-def _assignment_parts(stmt: ast.stmt) -> tuple[list[ast.expr], ast.expr | None] | None:
-    """Return all targets and the value for a supported assignment."""
-    if isinstance(stmt, ast.Assign):
-        return stmt.targets, stmt.value
-    if isinstance(stmt, ast.AnnAssign):
-        return [stmt.target], stmt.value
-    return None
-
-
-def _stmt_calls_dep(stmt: ast.stmt, dep_name: str | None, stop_at_call: ast.Call | None = None) -> bool:
-    """Check expression fields on ``stmt`` without searching nested bodies.
-
-    ``stop_at_call`` narrows the match from "any call to ``dep_name``" to one
-    specific call node. A dep reached with two different ``pl.constexpr``
-    bindings is compiled once per binding, and each of those compilations must
-    read the metadata live at *its own* call site — stopping at the first call
-    to the name would hand every later binding the first site's tensors.
-    """
-    if stop_at_call is None and dep_name is None:
-        return False
-
-    def matches(node: ast.AST) -> bool:
-        if stop_at_call is not None:
-            return node is stop_at_call
-        return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == dep_name
-
-    # Nested bodies are skipped here and walked by the caller one statement at a
-    # time, so the metadata a scope defines before the call is still collected.
-    nested_stmt_fields = {"body", "orelse", "finalbody", "handlers"}
-    for field, value in ast.iter_fields(stmt):
-        if field in nested_stmt_fields:
-            continue
-        items = value if isinstance(value, list) else [value]
-        for item in items:
-            if not isinstance(item, ast.AST):
-                continue
-            if any(matches(node) for node in ast.walk(item)):
-                return True
-    return False
-
-
-def _update_local_tensor_meta(
-    stmt: ast.stmt,
-    local: dict[str, TensorMeta],
-    dim_values: dict[str, ShapeDim],
-    deps: _DepScan,
-    resolve_int: Callable[[ast.expr], int | None],
-    pl_attr_handlers: dict[str, Callable[[ast.Call, str | None], TensorMeta | None]],
-) -> None:
-    """Apply one assignment's metadata effects to the source-ordered state."""
-    parts = _assignment_parts(stmt)
-    if parts is None:
-        _forget_rebound_dims(stmt, dim_values)
-        return
-    targets, value = parts
-    named_target = next((t.id for t in targets if isinstance(t, ast.Name)), None)
-    has_named_target = named_target is not None
-    meta: TensorMeta | None = None
-    preserve_existing = False
-    dep_returns: list[_DepReturn] = [_DEP_RETURN_DECLINED for _ in targets]
-
-    # Python evaluates the RHS once before assigning any target. Infer all RHS
-    # effects from the same pre-assignment state so a self-referential chained
-    # assignment cannot affect the metadata applied to later targets.
-    if isinstance(value, ast.Subscript) and has_named_target:
-        meta = _subscript_slice_meta(value, local, resolve_int)
-    elif isinstance(value, ast.Name) and has_named_target:
-        meta = local.get(value.id)
-    elif isinstance(value, ast.Call):
-        fn = value.func
-        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and has_named_target:
-            handler = pl_attr_handlers.get(fn.attr)
-            if handler is not None:
-                # The target name seeds any dynamic symbol the handler has to
-                # synthesize for a runtime-sized extent.
-                meta = handler(value, named_target)
-            else:
-                # Keep the pre-existing behavior for pl operations whose
-                # result metadata this extractor does not model (for example,
-                # same-shaped pl.assemble rebindings).
-                preserve_existing = True
-        elif isinstance(fn, ast.Name) and fn.id in deps.io:
-            # The in-place ``Out``-param convention first; a callee that
-            # allocates its own results falls through to its return statement.
-            dep_returns = [_dep_out_metas_or_return(value, fn.id, target, deps, local) for target in targets]
-            # Preserve the existing dependency-result behavior when neither
-            # rule resolves the callee's results: an already-known target keeps
-            # its metadata until a later supported rebinding can refine it.
-            # This is how bare inline helpers propagate same-shaped results
-            # today. A target the return descent proved stale is exempt — see
-            # ``_dep_return_metas``.
-            preserve_existing = True
-
-    _update_dim_values(targets, value, dim_values, local)
-    for target, dep_return in zip(targets, dep_returns, strict=True):
-        _apply_dep_return(local, dep_return)
-        named = target if isinstance(target, ast.Name) else None
-
-        if named is None:
-            continue
-        if meta is not None:
-            local[named.id] = meta
-        elif value is not None and not preserve_existing:
-            # Any unsupported rebinding shadows an older parameter or local tensor
-            # rather than leaving stale metadata visible.
-            local.pop(named.id, None)
-
-
-def _update_dim_values(
-    targets: list[ast.expr],
-    value: ast.expr | None,
-    dim_values: dict[str, ShapeDim],
-    local: Mapping[str, TensorMeta],
-) -> None:
-    """Apply one assignment's effect on the names bound to a tensor dim.
-
-    ``d = pl.tensor.dim(src, k)`` and ``d = src.shape[k]`` bind ``d`` to dim
-    ``k`` of ``src``; ``M, N = src.shape`` binds each name to its position. The
-    dim is read from ``local`` as it stands before the assignment, so a later
-    rebinding of ``src`` cannot change what ``d`` already holds. Any other
-    assignment rebinds its names, which drops the dims they held. A starred
-    unpack shifts the positions, so it binds none.
-    """
-    if value is None:
-        return
-    dim = _alias_dim(_extract_dim_alias(value), local)
-    unpack_src = _shape_attr_source(value)
-    unpack_meta = None if unpack_src is None else local.get(unpack_src)
-    for target in targets:
-        if isinstance(target, ast.Name):
-            if dim is None:
-                dim_values.pop(target.id, None)
-            else:
-                dim_values[target.id] = dim
-            continue
-        if not isinstance(target, (ast.Tuple, ast.List)):
-            continue
-        starred = any(isinstance(elt, ast.Starred) for elt in target.elts)
-        for axis, elt in enumerate(target.elts):
-            if (
-                unpack_meta is not None
-                and not starred
-                and isinstance(elt, ast.Name)
-                and axis < len(unpack_meta.shape)
-            ):
-                dim_values[elt.id] = unpack_meta.shape[axis]
-                continue
-            _forget_names(elt, dim_values)
-
-
-def _forget_rebound_dims(stmt: ast.stmt, dim_values: dict[str, ShapeDim]) -> None:
-    """A ``for`` or ``with ... as`` target rebinds its names, so the dims they held are gone."""
-    if isinstance(stmt, ast.For):
-        _forget_names(stmt.target, dim_values)
-    elif isinstance(stmt, ast.With):
-        for item in stmt.items:
-            if item.optional_vars is not None:
-                _forget_names(item.optional_vars, dim_values)
-
-
-def _forget_names(target: ast.expr, dim_values: dict[str, ShapeDim]) -> None:
-    for node in ast.walk(target):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            dim_values.pop(node.id, None)
-
-
-def _walk_local_tensor_meta_stmts(
-    stmts: list[ast.stmt],
-    stop_at_dep: str | None,
-    local: dict[str, TensorMeta],
-    dim_values: dict[str, ShapeDim],
-    deps: _DepScan,
-    resolve_int: Callable[[ast.expr], int | None],
-    pl_attr_handlers: dict[str, Callable[[ast.Call, str | None], TensorMeta | None]],
-    stop_at_call: ast.Call | None = None,
-) -> bool:
-    """Walk supported DSL scopes in source order until the selected call."""
-    for stmt in stmts:
-        if _stmt_calls_dep(stmt, stop_at_dep, stop_at_call):
-            return True
-        _update_local_tensor_meta(stmt, local, dim_values, deps, resolve_int, pl_attr_handlers)
-        for attr in ("body", "orelse", "finalbody"):
-            nested = getattr(stmt, attr, None)
-            if isinstance(nested, list) and _walk_local_tensor_meta_stmts(
-                nested,
-                stop_at_dep,
-                local,
-                dim_values,
-                deps,
-                resolve_int,
-                pl_attr_handlers,
-                stop_at_call,
-            ):
-                return True
-    return False
-
-
-@dataclass(frozen=True)
-class _StaticScope:
-    """Resolves an operand to the compile-time value it names in a function.
-
-    Resolution mirrors the specializer's folding: the same namespace, the same
-    shadowing, the same ``pl.constexpr`` binding. It may accept a spelling the
-    generated program then rejects (``Cfg.DT`` on a module-level class); the
-    parser reports that one by name, which is still clearer than a dropped meta.
-
-    Attributes:
-        namespace: The function's globals plus closure cells
-        shadowed: Its parameters and assignment targets, which hide a same-named
-            global here exactly as they do in the specializer's free-name folding
-        constexpr: Its ``pl.constexpr`` binding, each value parsed back to an
-            expression
-    """
-
-    namespace: Mapping[str, Any]
-    shadowed: frozenset[str]
-    constexpr: Mapping[str, ast.expr]
-
-    @classmethod
-    def of(cls, func: Any, constexpr_values: Mapping[str, str] | None) -> _StaticScope:
-        """The scope of ``func``, under its ``pl.constexpr`` binding (name → folded source text)."""
-        return cls(
-            namespace=func_name_lookup(func),
-            shadowed=frozenset(_body_local_names(func)),
-            constexpr={
-                name: ast.parse(text, mode="eval").body for name, text in (constexpr_values or {}).items()
-            },
-        )
-
-    def fold(self, node: ast.expr | None) -> ast.expr | None:
-        """The folded value's expression for a ``pl.constexpr`` parameter, else ``node``."""
-        if isinstance(node, ast.Name) and node.id in self.constexpr:
-            return self.constexpr[node.id]
-        return node
-
-    def value(self, node: ast.expr) -> Any:
-        """The value a constant name or attribute chain is bound to, else None.
-
-        Covers a module-level or closure constant and an attribute chain rooted
-        at a module or class (``pl.FP32``, ``pl.TensorLayout.NZ``). Attributes
-        are read only off modules and classes, so resolving an operand never
-        runs an instance property.
-        """
-        if isinstance(node, ast.Name):
-            return None if node.id in self.shadowed else self.namespace.get(node.id)
-        if isinstance(node, ast.Attribute):
-            base = self.value(node.value)
-            if isinstance(base, (types.ModuleType, type)):
-                return getattr(base, node.attr, None)
-        return None
-
-    def int_shape(self, node: ast.expr) -> tuple[int, ...] | None:
-        """A shape constant: a name bound to a list or tuple of ints."""
-        value = self.value(node) if isinstance(node, ast.Name) else None
-        if not isinstance(value, (list, tuple)):
-            return None
-        return tuple(value) if all(isinstance(d, int) and not isinstance(d, bool) for d in value) else None
-
-
-def _extract_local_tensor_metas(
-    func: Any,
-    seed_meta: dict[str, TensorMeta] | None = None,
-    caller_func_type: str = "orchestration",
-    stop_at_dep: str | None = None,
-    dep_seen: frozenset[int] = frozenset(),
-    stop_at_call: ast.Call | None = None,
-    constexpr_values: Mapping[str, str] | None = None,
-) -> dict[str, TensorMeta]:
-    """Infer ``TensorMeta`` for the local tensor variables in ``func``'s body.
-
-    Walks the body in source order, tracking the three ways a local tensor can
-    be produced inside a JIT function:
-
-    1. ``var = pl.create_tensor([shape], dtype=pl.XXX)`` — each operand by
-       position or keyword. Shape from a list or tuple literal (literal ints,
-       ``Name`` refs to int globals, ``M`` from ``M, N = src.shape`` /
-       ``src.shape[k]``, and simple int arithmetic over those), or whole from
-       ``src.shape`` or a module-level shape constant. Dtype from ``pl.XXX``, a
-       module-level or closure constant bound to one, or ``src.dtype``; a
-       non-ND ``layout`` the same way.
-       A shape element that resolves through a dynamic alias — either
-       ``tokens = pl.tensor.dim(P, k)`` for a seeded param ``P`` whose dim
-       ``k`` is ``DynDim``-bound, or a direct reference to a DynVar
-       declared in the seed metas — stamps the matching ``DynDim`` onto the
-       local's shape so the dynamic chain keeps flowing through subsequent
-       deps.
-    2. ``var = pl.slice(src, [shape], [...])`` — dtype inherited from ``src`` (a
-       parameter or earlier local); each shape dim that is a static int is used
-       as-is, and a non-static dim (e.g. a runtime ``valid_len``) falls back to
-       ``src``'s corresponding dim, since a slice is bounded above by its
-       parent. ``src`` dims that are themselves ``DynDim`` flow through
-       transparently. The subscript-slice sugar ``var = src[a:b, i, ...]`` (an
-       ``ast.Subscript``) is the documented equivalent and is tracked the same
-       way: each slice dim resolves to ``stop - start`` (parent-dim fallback
-       when not static), a scalar index drops its dim, and trailing implicit
-       ``:`` dims keep the parent extent.
-    3. ``v1, ..., vk = jit_dep(args)`` where ``jit_dep`` is an
-       ``@pl.jit.incore`` / ``inline`` / ``opaque`` callee with ``k``
-       ``pl.Out[...]`` parameters — each ``vi`` inherits the meta of the caller
-       argument bound to the i-th ``Out`` parameter (the in-place-output
-       convention every such kernel follows, and the same heuristic
-       ``_infer_return_type`` uses on the callee side).
-    4. ``v1, ..., vk = jit_dep(args)`` where ``jit_dep`` instead allocates its
-       own results (``a = pl.create_tensor(...); ...; return a, b``) — the
-       extractor descends into the callee's body, seeded with the params this
-       call site binds, and each ``vi`` takes the meta of the i-th returned
-       name (see :func:`_dep_return_metas`). ``dep_seen`` carries the ``id()``
-       of every function already on that stack so the descent cannot loop.
-
-    ``seed_meta`` pre-populates the table with the caller's parameter metas
-    (including any ``DynDim`` entries those carry) so a ``pl.slice`` of a
-    parameter, a dep call passing a parameter through, or a local
-    ``pl.create_tensor`` sized off a dynamic dim of a parameter all resolve.
-
-    A *scalar parameter* is a runtime value and therefore never resolves a
-    shape dim statically; a dim sized off one becomes a synthesized ``DynDim``
-    like any other runtime extent. Size a local off a module-level or closure
-    constant, a ``pl.constexpr`` parameter, or a static dim of another tensor
-    when the shape has to be static.
-
-    A ``pl.create_tensor`` / ``pld.window`` dim that no static rule resolves —
-    a runtime extent such as ``pld.world_size()``, ``pl.tensor.read(cfg, [0])``,
-    or arithmetic over a ``DynDim`` — becomes a synthesized ``DynDim`` (see
-    :func:`_synthesized_dyn_dim`) rather than voiding the whole meta. Everything
-    else not statically resolvable is still skipped silently, and the clear
-    ``ValueError`` in ``Specializer._build_params`` fires for that variable.
-    When ``stop_at_dep`` is provided, extraction stops
-    immediately before the first source-ordered call to that dependency. This
-    produces the point-in-time metadata visible to that call and ignores later
-    rebindings. ``stop_at_call`` selects one specific call node instead, which
-    is what a dep reached with several ``pl.constexpr`` bindings needs: each
-    binding is a separate compilation and must see the tensors live at its own
-    call site, not at the first call to the same name.
-
-    ``constexpr_values`` is ``func``'s own ``pl.constexpr`` binding (parameter
-    name → folded source text). A shape or dtype operand naming one resolves to
-    that value, as the specializer folds it, instead of to a runtime extent.
-    """
-    func_def = _get_func_def(func)
-    local: dict[str, TensorMeta] = dict(seed_meta or {})
-    scope = _StaticScope.of(func, constexpr_values)
-    dim_values: dict[str, ShapeDim] = {}
-    dynvar_anchors = _build_dynvar_anchor_index(seed_meta or {})
-
-    def _resolve_shape_elt(elt: ast.expr) -> ShapeDim | None:
-        """Resolve a shape element to an ``int`` or a ``DynDim``.
-
-        Dynamic resolution paths (added on top of the original static integer
-        resolver):
-
-        - ``Name`` bound to dim ``k`` of ``P`` (``pl.tensor.dim(P, k)``,
-          ``P.shape[k]``, or ``M, N = P.shape``) → that dim as it was when the
-          name was bound, a ``DynDim`` flowing through as-is.
-        - ``Name`` that's a DynVar declared on a seeded param → returns the
-          DynDim of the (first) anchor site.
-        - ``P.shape[k]`` / ``pl.tensor.dim(P, k)`` written inline → dim ``k``
-          of ``P``, the same as through a named alias.
-
-        Falls back to integer resolution for literal ints, int globals,
-        ``pl.constexpr`` parameters, and arithmetic over those.
-        """
-        if isinstance(elt, ast.Constant) and isinstance(elt.value, int):
-            return elt.value
-        if isinstance(elt, (ast.Subscript, ast.Call)):
-            return _alias_dim(_extract_dim_alias(elt), local)
-        if isinstance(elt, ast.Name):
-            if elt.id in scope.constexpr:
-                return _resolve_shape_elt(scope.constexpr[elt.id])
-            # A name bound to a dim: pl.tensor.dim(P, k) / P.shape[k] / k-th of P.shape
-            dim = dim_values.get(elt.id)
-            if dim is not None:
-                return dim
-            # Direct DynVar reference (e.g. M used as a shape entry).
-            anchors = dynvar_anchors.get(elt.id)
-            if anchors:
-                p, k = anchors[0]
-                src_meta = local.get(p)
-                if src_meta is not None and k < len(src_meta.shape):
-                    d = src_meta.shape[k]
-                    if isinstance(d, DynDim):
-                        return d
-            # Static int via globals (module-level or closure constants).
-            value = scope.value(elt)
-            if isinstance(value, int) and not isinstance(value, bool):
-                return value
-            return None
-        if isinstance(elt, ast.BinOp):
-            lhs = _resolve_shape_elt(elt.left)
-            rhs = _resolve_shape_elt(elt.right)
-            # Arithmetic over DynDim is not statically resolvable here; we
-            # only fold int·int. Anything else (DynDim+int, DynDim*DynDim)
-            # is left unresolved — the parent-dim fallback in _slice_meta /
-            # the silent skip in _create_tensor_meta is the right behaviour.
-            if isinstance(lhs, int) and isinstance(rhs, int):
-                return _fold_int_arith(elt.op, lhs, rhs)
-            return None
-        if isinstance(elt, ast.UnaryOp):
-            v = _resolve_shape_elt(elt.operand)
-            if not isinstance(v, int):
-                return None
-            if isinstance(elt.op, ast.USub):
-                return -v
-            if isinstance(elt.op, ast.UAdd):
-                return v
-            return None
-        return None
-
-    def _resolve_int(elt: ast.expr) -> int | None:
-        """Integer-only wrapper retained for _slice_meta's existing call site."""
-        v = _resolve_shape_elt(elt)
-        return v if isinstance(v, int) else None
-
-    def _resolve_whole_shape(node: ast.expr | None) -> tuple[ShapeDim, ...] | None:
-        """Resolve a shape operand that names a whole shape instead of listing it.
-
-        Covers ``src.shape`` of a tracked tensor and a module-level or closure
-        constant holding a list or tuple of ints — both of which the specializer
-        folds into a literal shape in the generated source.
-        """
-        if node is None:
-            return None
-        src = _shape_attr_source(node)
-        if src is not None:
-            return local[src].shape if src in local else None
-        return scope.int_shape(node)
-
-    def _resolve_shape(node: ast.expr | None, dyn_base: str | None = None) -> tuple[ShapeDim, ...] | None:
-        """Resolve a shape operand, optionally synthesizing runtime-only dims.
-
-        A list or tuple literal resolves element by element; ``src.shape`` or a
-        shape constant resolves whole (see :func:`_resolve_whole_shape`).
-
-        ``dyn_base`` is the name of the local being assigned. When given, a dim
-        that no static rule resolves becomes a synthesized ``DynDim`` instead of
-        failing the whole shape (see :func:`_synthesized_dyn_dim`). Callers that
-        pass ``None`` keep the strict all-or-nothing behaviour.
-        """
-        node = scope.fold(node)
-        whole = _resolve_whole_shape(node)
-        if whole is not None:
-            return whole
-        if not isinstance(node, (ast.List, ast.Tuple)):
-            return None
-        dims: list[ShapeDim] = []
-        for i, elt in enumerate(node.elts):
-            v = _resolve_shape_elt(elt)
-            if v is None:
-                if dyn_base is None:
-                    return None
-                v = _synthesized_dyn_dim(func_def.name, dyn_base, i)
-            dims.append(v)
-        return tuple(dims)
-
-    def _resolve_dtype(node: ast.expr | None) -> DataType | None:
-        """Resolve a ``dtype`` operand to the ``DataType`` it evaluates to.
-
-        Resolves by value, not by spelling, so the inferred meta agrees with
-        what the specializer folds into the generated source: ``WDT`` bound to
-        ``pl.FP32`` at module or closure scope is ``FP32`` exactly as the
-        literal ``pl.FP32`` is, a ``pl.constexpr`` parameter is its folded
-        value, and ``src.dtype`` is the dtype of the tensor ``src`` holds at
-        this point of the walk.
-        """
-        node = scope.fold(node)
-        if node is None:
-            return None
-        if isinstance(node, ast.Attribute) and node.attr == "dtype" and isinstance(node.value, ast.Name):
-            src_meta = local.get(node.value.id)
-            if src_meta is not None:
-                return src_meta.dtype
-        value = scope.value(node)
-        return value if isinstance(value, DataType) else None
-
-    def _create_tensor_meta(call: ast.Call, target: str | None = None) -> TensorMeta | None:
-        # pl.create_tensor(shape, dtype, layout, ...) — each by position or keyword.
-        # A runtime-sized extent (``pl.create_tensor([n, 128], ...)`` where ``n``
-        # is read from a tensor) synthesizes a dynamic dim rather than dropping
-        # the meta -- the allocation itself is runtime-sized either way.
-        shape = _resolve_shape(_call_operand(call, 0, "shape"), target)
-        dtype_val = _resolve_dtype(_call_operand(call, 1, "dtype"))
-        # An omitted layout is ND. One that does not resolve declines the meta:
-        # claiming ND for it would silently mis-declare every dep it reaches.
-        layout_node = scope.fold(_call_operand(call, 2, "layout"))
-        layout = _ir.TensorLayout.ND if layout_node is None else scope.value(layout_node)
-        if shape is None or dtype_val is None or not isinstance(layout, _ir.TensorLayout):
-            return None
-        # ND is recorded as no layout — what an omitted annotation slot means.
-        return TensorMeta(
-            shape=shape, dtype=dtype_val, layout=None if layout == _ir.TensorLayout.ND else layout
-        )
-
-    def _window_meta(call: ast.Call, target: str | None = None) -> TensorMeta | None:
-        # pld.window(buffer, shape, *, dtype) — a distributed window view over a
-        # window buffer. Lets a host orchestrator's per-rank window locals
-        # propagate their meta into the ``pld.DistributedTensor`` parameters of
-        # the chip orchestrator it calls. A runtime-sized dim
-        # (``[pld.world_size(), 1]``) synthesizes a dynamic dim, the same way
-        # create_tensor does.
-        shape = _resolve_shape(_call_operand(call, 1, "shape"), target)
-        dtype_val = _resolve_dtype(_call_operand(call, None, "dtype"))
-        if shape is None or dtype_val is None:
-            return None
-        return TensorMeta(shape=shape, dtype=dtype_val)
-
-    def _reshape_meta(call: ast.Call, target: str | None = None) -> TensorMeta | None:
-        # pl.reshape(input, shape) — dtype inherited from source tensor.
-        src = _call_operand(call, 0, "input")
-        if not isinstance(src, ast.Name) or src.id not in local:
-            return None
-        src_meta = local[src.id]
-        shape_node = _call_operand(call, 1, "shape")
-        if shape_node is None:
-            return None
-        # Strict on purpose (no ``target``): a reshape's dims are constrained by
-        # the source's element count, which a freshly invented symbol cannot
-        # express. ``pl.slice`` below is strict for the mirror reason — it
-        # already has a better answer, the parent dim's static bound.
-        shape = _resolve_shape(shape_node)
-        if shape is None:
-            return None
-        # A reshape re-groups the dims a layout describes, so the source layout
-        # need not hold on the result — but claiming ND instead would be the
-        # same silent mis-declaration. Decline the meta and let _build_params
-        # raise its clear "missing type annotation" error.
-        if src_meta.layout not in (None, _ir.TensorLayout.ND):
-            return None
-        return TensorMeta(shape=shape, dtype=src_meta.dtype)
-
-    def _slice_meta(call: ast.Call, target: str | None = None) -> TensorMeta | None:
-        # pl.slice(input, shape, offset, ...) — each by position or keyword.
-        src = _call_operand(call, 0, "input")
-        if not isinstance(src, ast.Name) or src.id not in local:
-            return None
-        src_meta = local[src.id]
-        shape_node = scope.fold(_call_operand(call, 1, "shape"))
-        whole = _resolve_whole_shape(shape_node)
-        if whole is not None:
-            if len(whole) != len(src_meta.shape):
-                return None
-            return TensorMeta(shape=whole, dtype=src_meta.dtype, layout=src_meta.layout)
-        if not isinstance(shape_node, (ast.List, ast.Tuple)) or len(shape_node.elts) != len(src_meta.shape):
-            return None
-        dims: list[ShapeDim] = []
-        for elt, parent_dim in zip(shape_node.elts, src_meta.shape, strict=True):
-            v = _resolve_int(elt)
-            # A non-static slice dim (e.g. a runtime ``valid_len = pl.min(...)``)
-            # is bounded above by the parent dim — advertise that static bound,
-            # the way hand-written @pl.program code annotates a kernel that
-            # consumes a narrowed view (see examples/models/04_paged_attention.py).
-            # If the parent dim is itself a DynDim, it propagates through.
-            dims.append(v if v is not None else parent_dim)
-        return TensorMeta(shape=tuple(dims), dtype=src_meta.dtype, layout=src_meta.layout)
-
-    deps = _DepScan(
-        io=_scan_dep_io(func, caller_func_type),
-        funcs={b.call_name: b.dep for b in _discover_dep_bindings(func, caller_func_type)},
-        seen=dep_seen | {id(func)},
-        constexpr=dict(constexpr_values or {}),
-        scope=scope,
-    )
-
-    # Dispatch table: pl.<attr>(...) → meta extraction function.
-    # Replaces sequential if-chains, reducing branch and statement counts.
-    _pl_attr_handlers = {
-        "create_tensor": _create_tensor_meta,
-        "slice": _slice_meta,
-        "window": _window_meta,
-        "reshape": _reshape_meta,
-    }
-
-    _walk_local_tensor_meta_stmts(
-        func_def.body,
-        stop_at_dep,
-        local,
-        dim_values,
-        deps,
-        _resolve_int,
-        _pl_attr_handlers,
-        stop_at_call,
-    )
-    return local
-
-
-class _SlicedArg(NamedTuple):
-    """A call-site argument of the form ``base[i]`` / ``base[i, j]`` that drops
-    one or more leading dims of a Name (the per-rank ``chip_orch(x[r], ...)``
-    dispatch pattern). ``drop`` counts the integer (non-slice) index elements;
-    the dep parameter inherits ``base``'s meta with those leading dims removed.
-    """
-
-    base: str
-    drop: int
-
-
 class _Specialization(NamedTuple):
     """Metadata derived from one signature or sample-argument specialization."""
 
@@ -1949,551 +187,6 @@ class _Specialization(NamedTuple):
     # Absent from ``arguments``: nothing is dispatched for a constexpr parameter.
     constexpr_values: dict[str, str]
     per_func_dyn: dict[int, dict[str, dict[int, DynDim]]]
-
-
-def _arg_ref(arg: ast.expr) -> str | _SlicedArg | None:
-    """Caller-side reference for a call argument.
-
-    - ``ast.Name`` → the variable name (``str``).
-    - ``ast.Subscript`` of a Name with integer indices (``x[r]``, ``x[r, 0]``)
-      → a ``_SlicedArg`` recording the base name and how many leading
-      dims the indexing drops. Slice indices (``x[r:r+1]``) keep their dim and
-      are not counted.
-    - anything else (literal, attribute, computed expr) → ``None``.
-    """
-    if isinstance(arg, ast.Name):
-        return arg.id
-    if isinstance(arg, ast.Subscript) and isinstance(arg.value, ast.Name):
-        sl = arg.slice
-        elts = sl.elts if isinstance(sl, ast.Tuple) else [sl]
-        drop = sum(1 for e in elts if not isinstance(e, ast.Slice))
-        if drop > 0:
-            return _SlicedArg(arg.value.id, drop)
-    return None
-
-
-def _extract_call_args_for_dep(
-    entry_func: Any, dep_name: str
-) -> list[tuple[str | None, str | _SlicedArg | None]] | None:
-    """Find the arguments passed to ``dep_name`` in ``entry_func``'s body.
-
-    Returns a unified list of ``(param_name, arg_ref)`` pairs:
-
-    - ``param_name`` is ``None`` for a positional argument (the consumer
-      pairs it with the dep's parameter list by index) and the keyword
-      name for a keyword argument.
-    - ``arg_ref`` is the caller-side reference: a variable name (``str``), a
-      ``_SlicedArg`` for a per-rank subscript (``x[r]``), or ``None`` for
-      other non-``Name`` expressions (literals, attribute access, …).
-
-    Mixed calls like ``dep(a, out=out)`` are preserved correctly. Returns
-    ``None`` if no call site to ``dep_name`` is found. Only the first call
-    site is examined.
-    """
-    func_def = _get_func_def(entry_func)
-    calls = [
-        node
-        for node in ast.walk(func_def)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == dep_name
-    ]
-    if not calls:
-        return None
-    return _call_arg_refs(min(calls, key=lambda call: (call.lineno, call.col_offset)))
-
-
-def _dep_call_nodes(caller_func: Any, dep_call_name: str) -> list[ast.Call]:
-    """Every call to ``dep_call_name`` in ``caller_func``'s body, in source order."""
-    func_def = _get_func_def(caller_func)
-    calls = [
-        node
-        for node in ast.walk(func_def)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == dep_call_name
-    ]
-    return sorted(calls, key=lambda call: (call.lineno, call.col_offset))
-
-
-def _fold_call_site_constant(
-    arg: ast.expr,
-    caller_constexpr: Mapping[str, str],
-    caller_globals: Mapping[str, Any],
-    caller_locals: frozenset[str],
-) -> str | None:
-    """Source text a dep's constexpr argument folds to, or None when it does not.
-
-    A bare name is either one of the caller's own constexpr parameters, which
-    forwards, or a module-level/closure constant. Anything else is evaluated in
-    the caller's namespace and rendered by the same writer the entry path uses,
-    so every documented value form reaches a dep the same way it reaches an
-    entry: ``helper(x, -1)``, ``helper(x, [16, 32])``, ``helper(x, pl.FP32)``,
-    ``helper(x, pl.Mem.Vec)``.
-
-    ``caller_locals`` are the caller's parameters and assignment targets. A
-    local shadows a same-named global, so it is removed from the namespace
-    before anything is resolved: without that, a caller with a runtime scalar
-    ``n`` and an unrelated module-level ``n = 16`` binds the dep's compile-time
-    parameter to 16 instead of rejecting the runtime value, and the dep is
-    compiled against a constant the caller never passed.
-
-    Returns None when there is no compile-time value — a runtime scalar, a
-    tensor, an expression over either — so the caller can report it against the
-    parameter it was bound to.
-    """
-    from .specializer import constant_source  # noqa: PLC0415
-
-    if isinstance(arg, ast.Name):
-        forwarded = caller_constexpr.get(arg.id)
-        if forwarded is not None:
-            return forwarded
-        if arg.id in caller_locals:
-            return None
-        return free_name_source(arg.id, caller_globals)
-    # Trusted input: the caller's own source, evaluated in its own globals with
-    # builtins stripped and its locals removed, so only constant construction
-    # can run and any run-time name is absent and raises — the rejection we
-    # want. Forwarded constexpr parameters are re-bound because they *do* have a
-    # compile-time value, unlike the runtime locals they sit beside.
-    namespace = {k: v for k, v in caller_globals.items() if k not in caller_locals}
-    namespace["__builtins__"] = {}
-    for forwarded_name, text in caller_constexpr.items():
-        try:
-            namespace[forwarded_name] = ast.literal_eval(text)
-        except (ValueError, SyntaxError):
-            continue
-    try:
-        value = eval(ast.unparse(arg), namespace)  # noqa: S307
-    except Exception:  # noqa: BLE001 - any failure means "no compile-time value"
-        return None
-    return constant_source(value)
-
-
-def _resolve_call_site_constexpr(
-    dep_name: str,
-    signature: tuple[list[str], list[str]],
-    call: ast.Call,
-    caller_name: str,
-    caller_binding: Mapping[str, str],
-    caller_globals: Mapping[str, Any],
-    caller_locals: frozenset[str],
-) -> dict[str, str]:
-    """Resolve one call site's ``pl.constexpr`` arguments into folded source text.
-
-    Args:
-        dep_name: The dependency's name, for diagnostics
-        signature: ``(constexpr parameter names, all parameter names)`` for the
-            dependency. Passed in rather than re-derived because the caller
-            resolves every call site of a dep and both lists cost a full
-            ``inspect.signature`` with annotation resolution.
-        call: The call node whose arguments to bind
-        caller_name: The calling function's name, for diagnostics
-        caller_binding: The caller's own resolved constexpr values, so a
-            forwarded parameter (``helper(x, BLOCK)``) carries through
-        caller_globals: The caller's global/closure namespace
-        caller_locals: The caller's parameters and assignment targets, which
-            shadow same-named globals
-
-    Returns:
-        Folded source text per constexpr parameter name
-
-    Raises:
-        TypeError: if a constexpr parameter is unbound at this call site or is
-            bound to something with no compile-time value.
-    """
-    constexpr_names, dep_param_names = signature
-    bound: dict[str, ast.expr] = {}
-    for index, arg in enumerate(call.args):
-        if index < len(dep_param_names):
-            bound[dep_param_names[index]] = arg
-    for keyword in call.keywords:
-        if keyword.arg is not None:
-            bound[keyword.arg] = keyword.value
-
-    resolved: dict[str, str] = {}
-    for name in constexpr_names:
-        arg = bound.get(name)
-        if arg is None:
-            raise TypeError(
-                f"@pl.jit function '{dep_name}': constexpr parameter '{name}' is not "
-                f"bound at the call site in '{caller_name}'. A 'pl.constexpr' parameter is "
-                f"resolved at compile time, so every call must pass it — a signature "
-                f"default is not read for a dep call."
-            )
-        folded = _fold_call_site_constant(arg, caller_binding, caller_globals, caller_locals)
-        if folded is None:
-            raise TypeError(
-                f"@pl.jit function '{dep_name}': constexpr parameter '{name}' is bound "
-                f"to '{ast.unparse(arg)}' at the call site in '{caller_name}', which has "
-                f"no compile-time value. Pass a literal, one of the caller's own "
-                f"'pl.constexpr' parameters, or a module-level/closure constant."
-            )
-        resolved[name] = folded
-    return resolved
-
-
-# A resolved compile-time binding: sorted ``(param, folded source text)`` pairs.
-# Hashable, so it can stand in the identity of one generated function.
-_ConstexprBinding = tuple[tuple[str, str], ...]
-# One generated ``@pl.function``: a Python function plus the compile-time
-# binding it is compiled against. Everything downstream used to key on
-# ``id(func)`` alone, which is why a dep reached with two different constants
-# had to be refused -- there was one slot to put it in.
-_VariantKey = tuple[int, _ConstexprBinding]
-
-
-def _freeze_binding(values: Mapping[str, str]) -> _ConstexprBinding:
-    """Normalise a resolved binding into its hashable identity form."""
-    return tuple(sorted(values.items()))
-
-
-@dataclass
-class _VariantPlan:
-    """Every generated function for one request, and how call sites reach them.
-
-    A ``pl.constexpr`` argument is folded into the callee's body, so two call
-    sites passing different constants need two different generated functions.
-    This plan is the expansion of the (constexpr-independent, cached) dep graph
-    into those per-binding functions, computed fresh per request because the
-    entry's own binding seeds it.
-
-    Attributes:
-        order: Every variant in leaf-first order, entry last — the order the
-            generated ``@pl.program`` must define them in.
-        jit_func: The ``JITFunction`` each variant specializes.
-        binding: Folded constexpr text per parameter, per variant.
-        origin: ``(caller variant, call name, call node)`` for the first call
-            site that produced each dep variant. Metadata is resolved from that
-            site, so each binding reads the tensors live at its own call rather
-            than at the first call sharing its name.
-        call_targets: Per variant, ``(call name, ordinal) -> callee variant``.
-            The ordinal is the call's position among same-named calls in source
-            order, which is how the specializer tells two otherwise identical
-            call sites apart.
-    """
-
-    order: list[_VariantKey]
-    jit_func: dict[_VariantKey, JITFunction]
-    binding: dict[_VariantKey, dict[str, str]]
-    origin: dict[_VariantKey, tuple[_VariantKey, str, ast.Call]]
-    call_targets: dict[_VariantKey, dict[tuple[str, int], _VariantKey]]
-
-    def naming_order(self, entry_key: _VariantKey) -> list[tuple[_VariantKey, JITFunction]]:
-        """The order generated names are handed out in, entry first.
-
-        Functions keep the leaf-first order names were allocated in before
-        variants existed, so a call graph with one binding per dep gets exactly
-        the names it got then. Within one function, variants are ordered by the
-        call site that produced them, so the first site in the source keeps the
-        unsuffixed name and later ones take ``__2``, ``__3``, … — reading the
-        generated program in source order then matches reading the original.
-        """
-        groups: dict[int, list[_VariantKey]] = {}
-        func_order: list[int] = []
-        for key in self.order:
-            if key == entry_key:
-                continue
-            func_id = key[0]
-            if func_id not in groups:
-                groups[func_id] = []
-                func_order.append(func_id)
-            groups[func_id].append(key)
-        result: list[tuple[_VariantKey, JITFunction]] = [(entry_key, self.jit_func[entry_key])]
-        for func_id in func_order:
-            # ``order`` is the reverse of the discovery walk, so one function's
-            # variants sit in reverse source order; flip them back.
-            result.extend((key, self.jit_func[key]) for key in reversed(groups[func_id]))
-        return result
-
-
-def _expand_constexpr_variants(
-    entry: JITFunction,
-    deps_topo: Sequence[JITFunction],
-    callers_by_id: Mapping[int, Sequence[tuple[Any, str]]],
-    entry_constexpr: Mapping[str, str],
-) -> _VariantPlan:
-    """Expand the dep graph into one generated function per compile-time binding.
-
-    Walks caller-first (``reversed(deps_topo)``), so by the time a dep is
-    reached every caller variant that can reach it already exists and its own
-    forwarded values are resolved. Each call site is folded independently; call
-    sites that agree on every value collapse onto one variant, which is what
-    keeps the ordinary single-binding program emitting exactly one function per
-    dep.
-
-    Args:
-        entry: The entry function, whose binding seeds the walk
-        deps_topo: Every reachable dep, leaf-first
-        callers_by_id: ``id(dep func) -> [(caller func, call name), ...]``
-        entry_constexpr: The entry's own resolved binding
-
-    Returns:
-        The full :class:`_VariantPlan` for this request
-
-    Raises:
-        TypeError: if a constexpr parameter is unbound at a call site or bound
-            to something with no compile-time value.
-    """
-    entry_key: _VariantKey = (id(entry._func), _freeze_binding(entry_constexpr))
-    plan = _VariantPlan(
-        order=[entry_key],
-        jit_func={entry_key: entry},
-        binding={entry_key: dict(entry_constexpr)},
-        origin={},
-        call_targets={entry_key: {}},
-    )
-    variants_by_func: dict[int, list[_VariantKey]] = {id(entry._func): [entry_key]}
-
-    for dep in reversed(deps_topo):
-        # Both lists cost a full ``inspect.signature`` with annotation
-        # resolution, so they are derived once per dep rather than per call
-        # site. A dep declaring no constexpr parameter cannot split at all, and
-        # skips call-site folding entirely.
-        signature = (_constexpr_params(dep._func), dep._param_names())
-        splits = bool(signature[0])
-        for caller_func, call_name in callers_by_id.get(id(dep._func), ()):
-            caller_globals = func_name_lookup(caller_func)
-            caller_locals = frozenset(_body_local_names(caller_func))
-            caller_name = getattr(caller_func, "__name__", "<caller>")
-            call_nodes = _dep_call_nodes(caller_func, call_name)
-            for caller_key in variants_by_func.get(id(caller_func), ()):
-                caller_binding = plan.binding[caller_key]
-                for ordinal, call in enumerate(call_nodes):
-                    values = (
-                        _resolve_call_site_constexpr(
-                            dep.__name__,
-                            signature,
-                            call,
-                            caller_name,
-                            caller_binding,
-                            caller_globals,
-                            caller_locals,
-                        )
-                        if splits
-                        else {}
-                    )
-                    dep_key: _VariantKey = (id(dep._func), _freeze_binding(values))
-                    if dep_key not in plan.binding:
-                        plan.order.append(dep_key)
-                        plan.jit_func[dep_key] = dep
-                        plan.binding[dep_key] = values
-                        plan.call_targets[dep_key] = {}
-                        plan.origin[dep_key] = (caller_key, call_name, call)
-                        variants_by_func.setdefault(id(dep._func), []).append(dep_key)
-                    plan.call_targets[caller_key][(call_name, ordinal)] = dep_key
-        if id(dep._func) not in variants_by_func:
-            # Reached by dep discovery but with no ``name(...)`` call node to
-            # fold against. It still has to be emitted -- dropping it would
-            # leave the caller calling an undefined function -- so it gets the
-            # empty binding, exactly what it received before variants existed.
-            fallback: _VariantKey = (id(dep._func), ())
-            plan.order.append(fallback)
-            plan.jit_func[fallback] = dep
-            plan.binding[fallback] = {}
-            plan.call_targets[fallback] = {}
-            variants_by_func[id(dep._func)] = [fallback]
-
-    # Collected caller-first; the generated program must define callees first.
-    plan.order.reverse()
-    return plan
-
-
-def _call_arg_refs(node: ast.Call) -> list[tuple[str | None, str | _SlicedArg | None]]:
-    """Unify one call node's positional and keyword args into ``(param, ref)`` pairs.
-
-    ``param`` is ``None`` for a positional argument (paired with the callee's
-    parameter list by index in :func:`_build_param_mapping`) and the keyword
-    name otherwise. ``**kwargs`` splats are skipped — they carry no name to
-    bind against.
-    """
-    result: list[tuple[str | None, str | _SlicedArg | None]] = [(None, _arg_ref(arg)) for arg in node.args]
-    result.extend((kw.arg, _arg_ref(kw.value)) for kw in node.keywords if kw.arg is not None)
-    return result
-
-
-def _build_param_mapping(
-    dep_param_names: list[str],
-    call_args: list[tuple[str | None, str | _SlicedArg | None]],
-) -> dict[str, str | _SlicedArg | None]:
-    """Map dep parameter name → caller argument ref from call-site args.
-
-    ``call_args`` is the unified form returned by
-    ``_extract_call_args_for_dep``: a list of ``(param_name, arg_ref)``
-    pairs where ``param_name is None`` marks a positional argument (paired
-    with ``dep_param_names`` by index) and a string is a keyword name. The
-    ``arg_ref`` may be a name (``str``), a ``_SlicedArg``, or ``None``.
-    Mixed positional + keyword call sites collapse to the same dict.
-    """
-    mapping: dict[str, str | _SlicedArg | None] = {}
-    pos_idx = 0
-    for param_name, arg_name in call_args:
-        if param_name is None:
-            if pos_idx < len(dep_param_names):
-                mapping[dep_param_names[pos_idx]] = arg_name
-            pos_idx += 1
-        else:
-            mapping[param_name] = arg_name
-    return mapping
-
-
-def _resolve_dep_call_metadata(
-    dep: JITFunction,
-    caller_func: Any,
-    caller_tensor_meta: dict[str, TensorMeta],
-    caller_scalar_dtypes: dict[str, DataType],
-    dep_dyn_map: dict[str, dict[int, DynDim]],
-    caller_func_type: str = "orchestration",
-    dep_call_name: str | None = None,
-    call_node: ast.Call | None = None,
-    caller_constexpr: Mapping[str, str] | None = None,
-) -> tuple[
-    dict[str, TensorMeta],
-    dict[str, DataType],
-]:
-    """Map ``dep``'s parameter names to TensorMeta / scalar dtypes using
-    ``caller_func``'s call-site arguments.
-
-    The caller may be the entry function or another dep (transitive case);
-    in either case we look up the (first) ``dep(...)`` call site in
-    ``caller_func``'s body and apply the positional-or-keyword mapping.
-    Intermediate tensors produced in the caller — ``pl.create_tensor``,
-    ``pl.slice`` views, and the return values of other ``@pl.jit`` deps — are
-    folded into the metadata pool (see ``_extract_local_tensor_metas``).
-    Falls back to name-based matching when call-site extraction fails.
-
-    ``caller_func_type`` is forwarded to ``_extract_local_tensor_metas``
-    so a host orchestrator's body can also recognise chip-orchestrator deps
-    when walking ``v = chip_orch(...)`` return-capture assignments.
-
-    ``dep_call_name`` is the name ``caller_func``'s source calls the dep by;
-    it differs from ``dep.__name__`` under an aliased import or any other
-    rebinding. Defaults to ``dep.__name__`` for callers that resolve a dep
-    reached under its own name.
-
-    ``call_node`` pins resolution to one specific call site instead of the
-    first one bearing that name. A dep called with two different
-    ``pl.constexpr`` bindings is compiled once per binding, and each of those
-    compilations reads the arguments and the point-in-time metadata of the call
-    site that produced it.
-
-    ``caller_constexpr`` is the caller's own ``pl.constexpr`` binding, so a
-    local the caller sizes off one of its compile-time parameters reaches the
-    dep with that static extent.
-    """
-    dep_param_names = dep._param_names()
-    call_name = dep_call_name or dep.__name__
-    call_args = (
-        _call_arg_refs(call_node)
-        if call_node is not None
-        else _extract_call_args_for_dep(caller_func, call_name)
-    )
-    intermediate_metas = _extract_local_tensor_metas(
-        caller_func,
-        seed_meta=caller_tensor_meta,
-        caller_func_type=caller_func_type,
-        stop_at_dep=call_name if call_args is not None and call_node is None else None,
-        stop_at_call=call_node,
-        constexpr_values=caller_constexpr,
-    )
-    # The extractor starts from caller_tensor_meta, then applies source-ordered
-    # rebindings. Its result is therefore the authoritative state at the call.
-    all_tensor_meta = intermediate_metas
-
-    dep_tensor_meta: dict[str, TensorMeta] = {}
-    dep_scalar_dtypes: dict[str, DataType] = {}
-
-    if call_args is not None:
-        for dep_param, caller_arg in _build_param_mapping(dep_param_names, call_args).items():
-            if caller_arg is None:
-                continue
-            if isinstance(caller_arg, _SlicedArg):
-                # Per-rank dispatch ``chip_orch(x[r], ...)``: the dep parameter
-                # inherits the base tensor's meta with ``drop`` leading dims
-                # removed (the subscripted dims selected by integer indices).
-                base_meta = all_tensor_meta.get(caller_arg.base)
-                if base_meta is not None and caller_arg.drop < len(base_meta.shape):
-                    dep_tensor_meta[dep_param] = TensorMeta(
-                        shape=base_meta.shape[caller_arg.drop :],
-                        dtype=base_meta.dtype,
-                        # Layout describes the trailing dims, so dropping
-                        # leading ones leaves it intact.
-                        layout=base_meta.layout,
-                    )
-                continue
-            if caller_arg in all_tensor_meta:
-                dep_tensor_meta[dep_param] = all_tensor_meta[caller_arg]
-            elif caller_arg in caller_scalar_dtypes:
-                # A scalar arg is a runtime value, so only its declared type
-                # crosses the call boundary.
-                dep_scalar_dtypes[dep_param] = caller_scalar_dtypes[caller_arg]
-    else:
-        # Fallback: name-based matching against the caller's metadata pool.
-        dep_tensor_meta = {n: all_tensor_meta[n] for n in dep_param_names if n in all_tensor_meta}
-        dep_scalar_dtypes = {n: caller_scalar_dtypes[n] for n in dep_param_names if n in caller_scalar_dtypes}
-
-    _overlay_dep_declared_dyn_dims(dep_dyn_map, dep_tensor_meta)
-    _overlay_dep_declared_layouts(dep, dep_tensor_meta)
-
-    return dep_tensor_meta, dep_scalar_dtypes
-
-
-def _overlay_dep_declared_dyn_dims(
-    dep_dyn_map: dict[str, dict[int, DynDim]], dep_tensor_meta: dict[str, TensorMeta]
-) -> None:
-    """Stamp the DynDims a dep declares itself onto its parameter metas, in place.
-
-    ``dep_dyn_map`` is pre-computed by ``_compute_per_func_dyndim_maps``. A
-    DynDim the caller actually derived takes precedence — its symbol is the one
-    bound at the call site — so only plain int dims and synthesized placeholders
-    are overwritten. The replacement keeps whatever ``static_bound`` the dim
-    already carried (the int extent, or a placeholder's ``1``) so cache keys stay
-    coherent.
-
-    Replacing a placeholder matters beyond naming: the dep's body may reference
-    its declared symbol (``for i in pl.range(NR)``). Keeping the invented name
-    on the parameter would leave that reference unbound in the generated
-    program, so the declaration wins whenever we only had a placeholder.
-
-    Args:
-        dep_dyn_map: Per-parameter ``dim_idx -> DynDim`` the dep declares
-        dep_tensor_meta: Per-parameter meta to update in place
-    """
-    for dep_param, dim_to_dyn in dep_dyn_map.items():
-        meta = dep_tensor_meta.get(dep_param)
-        if meta is None:
-            continue
-        new_shape: list[ShapeDim] = list(meta.shape)
-        changed = False
-        for i, dyn in dim_to_dyn.items():
-            if i >= len(new_shape):
-                continue
-            existing = new_shape[i]
-            if isinstance(existing, DynDim) and not existing.synthesized:
-                continue
-            static_bound = existing.static_bound if isinstance(existing, DynDim) else existing
-            new_shape[i] = DynDim(name=dyn.name, literal=dyn.literal, static_bound=static_bound)
-            changed = True
-        if changed:
-            dep_tensor_meta[dep_param] = TensorMeta(
-                shape=tuple(new_shape), dtype=meta.dtype, layout=meta.layout
-            )
-
-
-def _overlay_dep_declared_layouts(dep: JITFunction, dep_tensor_meta: dict[str, TensorMeta]) -> None:
-    """Fill in layouts a dep declares itself, in place.
-
-    Nothing on the caller side carries them — an argument's meta reflects the
-    *caller's* annotation — so without this a dep declaring
-    ``pl.Tensor[[...], pl.NZ]`` under a caller that declares none compiles as
-    ND, silently. The caller wins on conflict, matching how the DynDim overlay
-    only fills what the caller left plain.
-
-    Args:
-        dep: The dep whose own annotations to read
-        dep_tensor_meta: Per-parameter meta to update in place
-    """
-    for dep_param, dep_layout in _param_layouts(dep._func, dep.__name__).items():
-        meta = dep_tensor_meta.get(dep_param)
-        if meta is None or meta.layout is not None:
-            continue
-        dep_tensor_meta[dep_param] = TensorMeta(shape=meta.shape, dtype=meta.dtype, layout=dep_layout)
 
 
 # ---------------------------------------------------------------------------
@@ -2516,6 +209,8 @@ def _run_config_lower_kwargs(run_config: Any) -> dict[str, Any]:
     }
     if run_config.memory_planner is not None:
         kwargs["memory_planner"] = run_config.memory_planner
+    if run_config.enable_software_pipeline is not None:
+        kwargs["enable_software_pipeline"] = run_config.enable_software_pipeline
     return kwargs
 
 
@@ -2537,20 +232,33 @@ def _resolve_memory_planner(run_config: Any) -> _passes.MemoryPlanner:
     return _passes.MemoryPlanner.PYPTO
 
 
-def _resolve_enable_buffer_ir() -> bool:
-    """Resolve the staged Buffer IR option inherited by ``ir.compile()``."""
+def _resolve_enable_buffer_ir(software_pipeline: bool | None = None) -> bool:
+    """Mirror compile's Tile IR selection for an explicit software pipeline."""
     ctx = _passes.PassContext.current()
-    return ctx.get_enable_buffer_ir() if ctx is not None else False
+    return (
+        ctx.get_enable_buffer_ir()
+        if ctx is not None
+        else not _resolve_enable_software_pipeline(software_pipeline)
+    )
+
+
+def _resolve_enable_software_pipeline(explicit: bool | None = None) -> bool:
+    """Resolve the explicit option, active context, then the default for caching."""
+    if explicit is not None:
+        return explicit
+    ctx = _passes.PassContext.current()
+    return ctx.get_enable_software_pipeline() if ctx is not None else False
 
 
 def _resolve_enable_pypto_l0c_double_buffer() -> bool:
-    """Resolve the legacy-PYPTO chooser dbC=2 opt-in for the cache key.
+    """Resolve the stored legacy dbC flag for the compatibility cache key.
 
     Like ``_resolve_memory_planner``, this flag is most often set by wrapping a
     call in ``with PassContext([], enable_pypto_l0c_double_buffer=True)``, which
     ``ir.compile()`` inherits. ``RunConfig`` does not carry this PassContext-only
-    flag, so the active context is the only source. ``make_cache_key`` ignores it
-    for DSA_RP and PTOAS, where dbC=2 is automatic.
+    flag, so the active context is the only source. Automatic dbC is disabled
+    for PYPTO and DSA_RP; PTOAS retains it independently of this value.
+    Existing cache-key handling is retained for compatibility.
     """
     ctx = _passes.PassContext.current()
     return ctx.get_enable_pypto_l0c_double_buffer() if ctx is not None else False
@@ -2570,6 +278,29 @@ def _resolve_runtime() -> _passes.RuntimeKind:
     return ctx.get_runtime() if ctx is not None else _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
 
 
+def _eager_platform(requested: str, bound: str) -> str:
+    """Compile for the bound platform; only a non-default different target conflicts."""
+    from pypto.runtime import CompileOptions  # noqa: PLC0415
+
+    if requested not in (CompileOptions().platform, bound):
+        raise ValueError(
+            f"CompileOptions platform {requested!r} conflicts with platform {bound!r} "
+            "bound by pypto.torch.init"
+        )
+    return bound
+
+
+def _eager_runtime(ambient: _passes.RuntimeKind, bound_name: str) -> _passes.RuntimeKind:
+    """Use the bound runtime unless an active PassContext conflicts with it."""
+    bound = _passes.runtime_kind_from_name(bound_name)
+    if _passes.PassContext.current() is not None and ambient != bound:
+        raise ValueError(
+            f"Active PassContext runtime {runtime_kind_to_name(ambient)!r} conflicts with runtime "
+            f"{bound_name!r} bound by pypto.torch.init"
+        )
+    return bound
+
+
 def _resolve_compile_request(run_config: Any) -> tuple[dict[str, Any], bool]:
     """Resolve compiler arguments and whether this call requires fresh compilation.
 
@@ -2584,7 +315,13 @@ def _resolve_compile_request(run_config: Any) -> tuple[dict[str, Any], bool]:
 
         kwargs = CompileOptions().as_compile_kwargs()
     else:
-        kwargs = run_config.compile_kwargs()
+        from pypto.runtime import CompileOptions  # noqa: PLC0415
+
+        kwargs = (
+            run_config.as_compile_kwargs()
+            if isinstance(run_config, CompileOptions)
+            else run_config.compile_kwargs()
+        )
     kwargs["dump_passes"] = coerce_dump_level(kwargs["dump_passes"])
     kwargs["emit_source_loc"] = emit_source_loc_default()
     outer = _validate_pass_context_conflicts(
@@ -2593,6 +330,7 @@ def _resolve_compile_request(run_config: Any) -> tuple[dict[str, Any], bool]:
         diagnostic_phase=kwargs.get("diagnostic_phase"),
         memory_planner=kwargs.get("memory_planner"),
         runtime=kwargs.get("runtime"),
+        enable_software_pipeline=kwargs.get("enable_software_pipeline"),
     )
     bypass = (
         kwargs["dump_passes"] is not PassDumpLevel.NONE
@@ -2600,9 +338,8 @@ def _resolve_compile_request(run_config: Any) -> tuple[dict[str, Any], bool]:
         or kwargs["profiling"]
         or get_active_profiler() is not None
         or kwargs.get("output_dir") is not None
-        or bool(os.environ.get("PYPTO_PROG_BUILD_DIR"))
-        or os.environ.get("PYPTO_EMIT_DEBUG_RUNNER") is not None
-        or os.environ.get("PYPTO_REBUILD_FROM_PTO") is not None
+        or explicit_env_request(os.environ.get("PYPTO_EMIT_DEBUG_RUNNER"))
+        or explicit_env_request(os.environ.get("PYPTO_REBUILD_FROM_PTO"))
         or kwargs.get("verification_level") is not None
         or kwargs["diagnostic_phase"] is not None
         or kwargs["disabled_diagnostics"] is not None
@@ -2632,10 +369,10 @@ def _persistent_dynamic_digest(static: str, values: tuple[tuple[int, str, str], 
 class _DepGraph(NamedTuple):
     """Dependency graph published as one state and treated as read-only."""
 
-    deps: list[JITFunction]
-    callers: dict[int, list[tuple[Any, str]]]
+    deps: "list[JITFunction]"
+    callers: "dict[int, list[tuple[JITFunction, str]]]"
     callees: dict[int, list[str]]
-    call_args: dict[tuple[int, str], list[tuple[str | None, str | _SlicedArg | None]] | None]
+    call_args: dict[tuple[int, str], list[tuple[str | None, str | _call_binding.SlicedArg | None]] | None]
 
 
 class _CachedLayouts(NamedTuple):
@@ -2650,7 +387,7 @@ class _CachedDepGraph:
     """Read-only graph data with an atomically replaced layout cache."""
 
     graph: _DepGraph
-    bindings: tuple[tuple[_DepBinding, ...], ...]
+    bindings: tuple[tuple[_call_binding.DepBinding, ...], ...]
     source_hash: str | None
     layout_dependencies: tuple[tuple[Any, tuple[str, ...]], ...]
     layouts: _CachedLayouts | None = None
@@ -2676,6 +413,20 @@ def _layout_dependency_names(func: Any) -> tuple[str, ...]:
 def _python_source(func: Any) -> str:
     """Cache immutable Python source without caching mutable dependency state."""
     return inspect.getsource(func)
+
+
+def _wrapper_call_wiring(
+    functions: "Sequence[JITFunction]", bindings: Sequence[Sequence[_call_binding.DepBinding]]
+) -> tuple[tuple[int, str, int], ...]:
+    """Fingerprint distinct wrappers of one callable without serializing IDs."""
+    if len({id(function._func) for function in functions}) == len(functions):
+        return ()
+    positions = {id(function): index for index, function in enumerate(functions)}
+    return tuple(
+        (index, call_name, positions[id(dep)])
+        for index, direct in enumerate(bindings)
+        for call_name, dep in direct
+    )
 
 
 class JITFunction:
@@ -2721,6 +472,7 @@ class JITFunction:
         external_aiv_source: str | None = None,
         external_dual_aiv_dispatch: bool = False,
         external_include_dirs: tuple[str, ...] = (),
+        external_binding: "ExternalJITBinding | None" = None,
     ) -> None:
         self._func = func
         self._func_type = func_type or "orchestration"
@@ -2733,6 +485,7 @@ class JITFunction:
         self._external_aiv_source = external_aiv_source
         self._external_dual_aiv_dispatch = external_dual_aiv_dispatch
         self._external_include_dirs = external_include_dirs
+        self._external_binding = external_binding
         self._dep_graph_state: _CachedDepGraph | None = None
         self._cache: dict[CacheKey, Any] = {}  # CacheKey → CompiledProgram
         self._artifact_objects: dict[Any, Any] = {}
@@ -2799,14 +552,14 @@ class JITFunction:
         # therefore agree with the generated program's for any single-binding
         # call graph, and stay a stable discriminator when a dep is emitted
         # more than once.
-        gen_names = _allocate_generated_names([(id(d._func), d) for d in [self, *state.graph.deps]])
+        gen_names = _allocate_generated_names([(id(d), d) for d in [self, *state.graph.deps]])
         layouts = tuple(
             sorted(
-                (gen_names[id(dep._func)], param, str(layout))
+                (gen_names[id(dep)], param, str(layout))
                 for dep in state.graph.deps
                 # ``dep.__name__`` here is the diagnostic name only — a layout
                 # error should name the user's own function.
-                for param, layout in _param_layouts(dep._func, dep.__name__).items()
+                for param, layout in _arguments.param_layouts(dep._func, dep.__name__).items()
             )
         )
         state.layouts = _CachedLayouts(bindings, layouts)
@@ -2821,10 +574,10 @@ class JITFunction:
         Published graphs are never modified. Returns:
 
         - ``deps_topo``: every reachable dep in leaf-first topological order
-          (deduplicated by underlying Python function identity). The entry
+          (deduplicated by JIT wrapper identity). The entry
           function is NOT included.
         - ``callers_by_dep_id``: for each dep, the list of
-          ``(caller_func, call_name)`` pairs whose bodies contain a call site
+          ``(caller_jit, call_name)`` pairs whose bodies contain a call site
           to it — ``call_name`` being the name that caller's source calls it
           by, which differs from ``dep.__name__`` under an aliased import.
           Recorded in DFS-discovery order; deduplicated within each list. The
@@ -2840,8 +593,8 @@ class JITFunction:
           set each context's ``dep_names`` so the body transformer rewrites
           nested dep calls into the ``self.<dep>(...)`` form required by
           multi-function ``@pl.program``.
-        - ``call_args_cache``: ``(id(caller_func), call_name)`` → unified
-          call-site arg list (see ``_extract_call_args_for_dep``) or
+        - ``call_args_cache``: ``(id(caller_jit), call_name)`` → unified
+          call-site arg list (see ``extract_call_args_for_dep``) or
           ``None`` if the call site isn't found. Cached so metadata
           resolution doesn't re-walk caller ASTs on every JIT call.
         """
@@ -2858,39 +611,47 @@ class JITFunction:
             if bindings == cached.bindings:
                 return cached
         deps_topo: list[JITFunction] = []
-        seen: set[int] = set()
-        callers_by_dep_id: dict[int, list[Any]] = {}
+        seen: set[int] = {id(self)}
+        callers_by_dep_id: dict[int, list[tuple[JITFunction, str]]] = {}
+        caller_edges: set[tuple[int, int, str]] = set()
         callees_by_func_id: dict[int, list[str]] = {}
-        call_args_cache: dict[tuple[int, str], list[tuple[str | None, str | _SlicedArg | None]] | None] = {}
+        call_args_cache: dict[
+            tuple[int, str], list[tuple[str | None, str | _call_binding.SlicedArg | None]] | None
+        ] = {}
 
-        def visit(func: Any, caller_func_type: str) -> None:
-            direct = _discover_dep_bindings(func, caller_func_type)
+        def visit(caller: JITFunction) -> None:
+            direct = _discover_dep_bindings(caller._func, caller._func_type)
             # Call names, not ``__name__``: these become ``ctx.dep_names``,
             # which the body transformer matches against the ``ast.Name``
             # the source actually calls.
-            callees_by_func_id[id(func)] = [b.call_name for b in direct]
+            callees_by_func_id[id(caller)] = [b.call_name for b in direct]
             for call_name, dep in direct:
-                # Key everything off ``id(dep._func)`` (the underlying
-                # Python function) — same key the downstream helpers
-                # use, and stable across multiple wrapper objects for
-                # the same source function.
-                callers = callers_by_dep_id.setdefault(id(dep._func), [])
-                if (func, call_name) not in callers:
-                    callers.append((func, call_name))
+                # Wrappers carry compilation semantics (level, kind, extern
+                # sources); two wrappers of one callable are distinct nodes.
+                callers = callers_by_dep_id.setdefault(id(dep), [])
+                edge = (id(dep), id(caller), call_name)
+                if edge not in caller_edges:
+                    caller_edges.add(edge)
+                    callers.append((caller, call_name))
                 # Memoise per-(caller, call name) call-site args once.
-                cache_key = (id(func), call_name)
+                cache_key = (id(caller), call_name)
                 if cache_key not in call_args_cache:
-                    call_args_cache[cache_key] = _extract_call_args_for_dep(func, call_name)
-                if id(dep._func) in seen:
+                    call_args_cache[cache_key] = _call_binding.extract_call_args_for_dep(
+                        caller._func,
+                        call_name,
+                        orchestrator=dep._func_type == "orchestration",
+                        graph=dep._func_type == "graph",
+                    )
+                if id(dep) in seen:
                     continue
                 # Mark before recursing — this also serves as a cycle
                 # guard (a self-recursive JIT function is unsupported
                 # but won't loop forever here).
-                seen.add(id(dep._func))
-                visit(dep._func, dep._func_type)
+                seen.add(id(dep))
+                visit(dep)
                 deps_topo.append(dep)
 
-        visit(self._func, self._func_type)
+        visit(self)
         graph = _DepGraph(
             deps_topo,
             callers_by_dep_id,
@@ -2901,16 +662,19 @@ class JITFunction:
         source_hash = (
             None
             if any(fn._func_type == "extern" for fn in [self, *deps_topo])
-            else self._compute_static_source_hash(deps_topo)
+            else self._compute_static_source_hash(deps_topo, bindings)
         )
         layout_dependencies = tuple(
             (dep._func, names) for dep in deps_topo if (names := _layout_dependency_names(dep._func))
         )
         state = _CachedDepGraph(graph, bindings, source_hash, layout_dependencies)
-        self._dep_graph_state = state
+        # Discovered wrappers own live provider inputs and declaration files.
+        # cache_in_snapshot already pins their graph for this compilation.
+        if not any(dep._external_binding is not None for dep in deps_topo):
+            self._dep_graph_state = state
         return state
 
-    def _get_deps(self) -> list[JITFunction]:
+    def _get_deps(self) -> list["JITFunction"]:
         """Return all transitively-reachable JIT deps in leaf-first order."""
         return self._get_dep_graph()[0]
 
@@ -2939,18 +703,41 @@ class JITFunction:
         request; :func:`_request_source_hash` layers it on top.
         """
         source_hash = self._get_static_source_hash()
-        records = []
+        records: list[tuple[Any, ...]] = []
         for index, jit_func in enumerate([self, *self._get_deps()]):
             func = jit_func._func
             namespace = func_name_lookup(func)
-            for name in _constant_dependency_names(func):
+            for name in _ast_analysis.constant_dependency_names(func):
                 folded = free_name_source(name, namespace)
                 if folded is None:
                     continue
                 records.append((index, func.__module__, func.__qualname__, name, folded))
+            if jit_func._func_type != "extern":
+                for name, source in _arguments.eager_tensor_annotation_fingerprints(
+                    func, _ast_analysis.get_func_def(func)
+                ).items():
+                    records.append((index, func.__module__, func.__qualname__, f"<eager:{name}>", source))
+            if jit_func._func_type == "inline":
+                # Tile annotations can retain factory values without closure
+                # cells or name DynVars with no body-value rendering. Hash the
+                # canonical annotation snapshot specialization uses.
+                for name, source in tile_annotation_fingerprints(func).items():
+                    records.append(
+                        (index, func.__module__, func.__qualname__, f"<annotation:{name}>", source)
+                    )
+            if jit_func._func_type == "extern":
+                records.append(
+                    (
+                        index,
+                        func.__module__,
+                        func.__qualname__,
+                        "<extern-return>",
+                        extern_return_annotation_fingerprint(func),
+                    )
+                )
         return compute_source_hash([source_hash, json.dumps(records, separators=(",", ":"))])
 
-    def _resolve_constexpr_bindings(self, entry_constexpr: Mapping[str, str]) -> _VariantPlan:
+    def _resolve_constexpr_bindings(self, entry_constexpr: Mapping[str, str]) -> _call_binding.VariantPlan:
         """Expand this request's call graph into one function per constexpr binding.
 
         Run before the cache key as well as during specialization: a dep's
@@ -2962,12 +749,12 @@ class JITFunction:
             entry_constexpr: The entry's own bindings, from argument binding
 
         Returns:
-            The request's :class:`_VariantPlan`
+            The request's :class:`VariantPlan`
         """
         deps_topo, callers_by_id, _, _ = self._get_dep_graph()
-        return _expand_constexpr_variants(self, deps_topo, callers_by_id, entry_constexpr)
+        return _call_binding.expand_constexpr_variants(self, deps_topo, callers_by_id, entry_constexpr)
 
-    def _constexpr_identity_records(self, plan: _VariantPlan) -> list[tuple[Any, ...]]:
+    def _constexpr_identity_records(self, plan: _call_binding.VariantPlan) -> list[tuple[Any, ...]]:
         """Flatten a variant plan into deterministic cache-identity records.
 
         Indexed by position in ``[self, *deps]`` and qualified by the defining
@@ -2992,13 +779,13 @@ class JITFunction:
         and staying silent keeps every existing key — and the artifacts behind
         it — valid.
         """
-        position = {id(jit_func._func): index for index, jit_func in enumerate([self, *self._get_deps()])}
+        position = {id(jit_func): index for index, jit_func in enumerate([self, *self._get_deps()])}
         split = len({key[0] for key in plan.order}) != len(plan.order)
         records: list[tuple[Any, ...]] = []
         for key in plan.order:
             func = plan.jit_func[key]._func
-            index = position.get(id(func), -1)
-            binding = _freeze_binding(plan.binding[key])
+            index = position.get(id(plan.jit_func[key]), -1)
+            binding = _call_binding.freeze_binding(plan.binding[key])
             for name, text in binding:
                 records.append((index, func.__module__, func.__qualname__, name, text))
             if not split:
@@ -3025,11 +812,13 @@ class JITFunction:
         state = self._get_dep_graph_state()
         if state.source_hash is not None:
             return state.source_hash
-        return self._compute_static_source_hash(deps)
+        return self._compute_static_source_hash(deps, state.bindings)
 
-    def _compute_static_source_hash(self, deps: list[JITFunction]) -> str:
+    def _compute_static_source_hash(
+        self, deps: list["JITFunction"], bindings: Sequence[Sequence[_call_binding.DepBinding]]
+    ) -> str:
         """Compute source structure on graph changes or external-source lookups."""
-        sources = []
+        sources: list[str] = []
         for jit_func in [self, *deps]:
             sources.append(
                 json.dumps(
@@ -3055,6 +844,9 @@ class JITFunction:
                 )
             else:
                 sources.append(_python_source(jit_func._func))
+        wiring = _wrapper_call_wiring([self, *deps], bindings)
+        if wiring:
+            sources.append(json.dumps(wiring, separators=(",", ":")))
         return compute_source_hash(sources)
 
     # ------------------------------------------------------------------
@@ -3078,21 +870,21 @@ class JITFunction:
 
         A numeric argument to a ``pl.Scalar`` parameter is a **runtime value**:
         it is dispatched as-is and never folded into the artifact, so it
-        contributes no metadata here and does not split the specialization
-        cache. A ``pl.constexpr`` parameter is the opposite -- its argument is
-        rendered to source text, leaves ``arguments`` so nothing is dispatched
+        contributes only its declared dtype here and does not split the
+        specialization cache by value. A ``pl.constexpr`` parameter is the
+        opposite -- its argument is rendered to source text, leaves ``arguments`` so nothing is dispatched
         for it, and reaches ``_get_source_hash`` so each distinct value selects
         its own artifact.
 
         Tensor metas carry ``DynDim`` entries for every param dim that is
         either declared dynamic at this function (``bind_dynamic`` / annotation
         ``pl.dynamic()``) **or** cascaded up from a dep's declarations.
-        Cascading happens during ``_compute_per_func_dyndim_maps`` so the cache
+        Cascading happens during ``compute_per_func_dyndim_maps`` so the cache
         key reflects every dynamic dim reachable through the dep graph — two
         calls with different runtime extents reuse the same compilation.
 
         Returns the per-function DynDim map alongside the entry metadata so
-        downstream specialization (``_resolve_dep_call_metadata``) can pull
+        downstream specialization (``resolve_dep_call_metadata``) can pull
         each dep's effective map without recomputing.
         """
         param_names = self._param_names()
@@ -3106,17 +898,18 @@ class JITFunction:
         arguments = dict(bound.arguments)
 
         deps, callers_by_id, _, call_args_cache = self._get_dep_graph()
-        per_func_dyn_maps = _compute_per_func_dyndim_maps(
-            self._func, param_names, deps, callers_by_id, call_args_cache
+        per_func_dyn_maps = _call_binding.compute_per_func_dyndim_maps(
+            self, param_names, deps, callers_by_id, call_args_cache
         )
-        entry_dyn_map = per_func_dyn_maps[id(self._func)]
+        entry_dyn_map = per_func_dyn_maps[id(self)]
         # A layout has no runtime counterpart on a torch tensor, so it comes
-        # from the annotation even on this path. FP4 vs FP4E2M1X2 likewise.
-        param_layouts = _param_layouts(self._func, self.__name__)
-        param_dtypes = _param_dtypes(self._func)
+        # from the annotation even on this path. Raw UINT8 carriers likewise
+        # need the annotation to identify their packed FP4 format.
+        param_layouts = _arguments.param_layouts(self._func, self.__name__)
+        param_dtypes = _arguments.param_dtypes(self._func)
         tensor_meta: dict[str, TensorMeta] = {}
-        scalar_dtypes: dict[str, DataType] = {}
-        constexpr_names = _constexpr_params(self._func)
+        scalar_dtypes = _arguments.param_scalar_dtypes(self._func)
+        constexpr_names = _arguments.constexpr_params(self._func)
         constexpr_values: dict[str, str] = {}
 
         from pypto.language.typing.scalar import RUNTIME  # noqa: PLC0415
@@ -3138,8 +931,29 @@ class JITFunction:
                     f"mode ({self.__name__}.compile() with no tensor arguments), where it is "
                     f"now redundant."
                 )
-            if _is_tensor(value):
-                tensor_meta[name] = _extract_tensor_meta(
+            if isinstance(value, DomainTensor):
+                from pypto.language.distributed.typing import DistributedTensor  # noqa: PLC0415
+
+                annotation = _arguments.resolve_annotation(
+                    sig.parameters[name].annotation, func_name_lookup(self._func)
+                )
+                if not isinstance(annotation, DistributedTensor) and annotation is not DistributedTensor:
+                    raise TypeError(
+                        f"parameter {name!r} requires a DistributedTensor annotation for DomainTensor"
+                    )
+                if entry_dyn_map.get(name) or (
+                    isinstance(annotation, DistributedTensor)
+                    and (tuple(annotation.shape or ()) != value.shape or annotation.dtype != value.dtype)
+                ):
+                    raise ValueError(
+                        f"external parameter {name!r} requires the declared static shape and dtype"
+                    )
+                layout = param_layouts.get(name)
+                if layout is not None and layout.name != "ND":
+                    raise ValueError(f"external parameter {name!r} requires ND layout")
+                tensor_meta[name] = TensorMeta(value.shape, value.dtype, layout, is_distributed=True)
+            elif _arguments.is_tensor(value):
+                tensor_meta[name] = _arguments.extract_tensor_meta(
                     value,
                     entry_dyn_map.get(name),
                     param_layouts.get(name),
@@ -3150,7 +964,9 @@ class JITFunction:
         # specialization and have no slot in the dispatch ABI, so the ordered
         # argument list this feeds must not carry them.
         for name in constexpr_names:
-            constexpr_values[name] = _resolve_constexpr_value(self.__name__, name, arguments.pop(name))
+            constexpr_values[name] = _arguments.resolve_constexpr_value(
+                self.__name__, name, arguments.pop(name)
+            )
 
         return (
             param_names,
@@ -3186,7 +1002,7 @@ class JITFunction:
         dispatch, exactly like a dynamic dim extent, and drops out of the cache
         key so one artifact serves every value. A value supplied anyway — a
         signature default, an explicit keyword, or ``pl.RUNTIME`` — is validated
-        and then contributes nothing (see :func:`_check_signature_scalar_value`).
+        and then contributes nothing (see :func:`check_signature_scalar_value`).
 
         A ``pl.constexpr`` parameter is the one kind that *does* need a value
         here, because its value is the artifact: it comes from ``kwargs`` or a
@@ -3218,10 +1034,10 @@ class JITFunction:
             ann_ns = func_name_lookup(self._func)
 
         deps, callers_by_id, _, call_args_cache = self._get_dep_graph()
-        per_func_dyn_maps = _compute_per_func_dyndim_maps(
-            self._func, param_names, deps, callers_by_id, call_args_cache
+        per_func_dyn_maps = _call_binding.compute_per_func_dyndim_maps(
+            self, param_names, deps, callers_by_id, call_args_cache
         )
-        entry_dyn_map = per_func_dyn_maps[id(self._func)]
+        entry_dyn_map = per_func_dyn_maps[id(self)]
 
         tensor_meta: dict[str, TensorMeta] = {}
         scalar_dtypes: dict[str, DataType] = {}
@@ -3251,7 +1067,7 @@ class JITFunction:
             if isinstance(annotation, Tensor):
                 if annotation.shape is None or annotation.dtype is None:
                     raise TypeError(bare_msg)
-                tensor_meta[name] = _signature_tensor_meta(
+                tensor_meta[name] = _arguments.signature_tensor_meta(
                     annotation,
                     annotation.dtype,
                     entry_dyn_map.get(name, {}),
@@ -3264,10 +1080,10 @@ class JITFunction:
                 raise TypeError(bare_msg)
 
             if isinstance(annotation, ConstexprMarker):
-                constexpr_values[name] = _resolve_constexpr_value(
+                constexpr_values[name] = _arguments.resolve_constexpr_value(
                     self.__name__,
                     name,
-                    _signature_constexpr_value(self.__name__, name, param, kwargs),
+                    _arguments.signature_constexpr_value(self.__name__, name, param, kwargs),
                 )
                 continue
 
@@ -3280,7 +1096,7 @@ class JITFunction:
                 # stays symbolic in the generated program and out of the cache
                 # key — one artifact serves every runtime value. Any value the
                 # caller supplied is only validated here.
-                _check_signature_scalar_value(self.__name__, name, param, kwargs)
+                _arguments.check_signature_scalar_value(self.__name__, name, param, kwargs)
                 scalar_dtypes[name] = scalar_dtype
                 continue
 
@@ -3342,7 +1158,11 @@ class JITFunction:
         # positionally OR by keyword. Keyword tensor samples (``lower(a=x)`` or
         # ``compile(a=x)``) must still bind through ``_bind_args``/``sig.bind``;
         # scalar/config kwargs do not block signature mode.
-        signature_mode = allow_signature_mode and not args and not any(_is_tensor(v) for v in kwargs.values())
+        signature_mode = (
+            allow_signature_mode
+            and not args
+            and not any(_arguments.is_tensor(v) or isinstance(v, DomainTensor) for v in kwargs.values())
+        )
         bind = self._bind_args_from_signature(kwargs) if signature_mode else self._bind_args(args, kwargs)
         param_names, arguments, tensor_meta, scalar_dtypes, constexpr_values, per_func_dyn = bind
 
@@ -3364,6 +1184,11 @@ class JITFunction:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
         allow_signature_mode: bool = False,
+        *,
+        _contract: ArtifactExecutionMode | None = None,
+        _preflight: Callable[[_ir.Program, list[Any]], None] | None = None,
+        _lookup_only: bool = False,
+        _kernel_config: "KernelConfig | None" = None,
     ) -> tuple[Any, list[Any], Any | None]:
         """Look up or build a specialized CompiledProgram.
 
@@ -3384,6 +1209,17 @@ class JITFunction:
         )
 
         compile_kwargs, bypass_cache = _resolve_compile_request(run_config)
+        target_platform = _platform_string(compile_kwargs["backend_type"], compile_kwargs["execution_mode"])
+        runtime = _resolve_runtime()
+        if _kernel_config is not None:
+            target_platform = _eager_platform(target_platform, _kernel_config.platform)
+            compile_kwargs["backend_type"], compile_kwargs["execution_mode"] = _parse_platform(
+                target_platform
+            )
+            runtime = _eager_runtime(runtime, _kernel_config.runtime)
+            if _passes.PassContext.current() is None:
+                # Let ir.compile create its context so explicit pass options remain valid.
+                compile_kwargs["runtime"] = runtime
         cache_config = capture_cache_config(getattr(run_config, "cache_config", None))
         record_stats(requests=1)
         if not cache_config.enabled:
@@ -3391,6 +1227,10 @@ class JITFunction:
         ordered_args = [
             specialization.arguments[n] for n in specialization.param_names if n in specialization.arguments
         ]
+
+        def preflight(parsed: _ir.Program) -> None:
+            if _preflight is not None:
+                _preflight(parsed, ordered_args)
 
         def build(**overrides: Any) -> Any:
             record_stats(generation_builds=1)
@@ -3402,9 +1242,21 @@ class JITFunction:
                     specialization.per_func_dyn,
                     pl,
                     **(compile_kwargs | overrides),
+                    **(
+                        {
+                            "_contract": _contract,
+                            "_preflight": preflight,
+                        }
+                        if _contract is not None
+                        else {}
+                    ),
                 )
 
-        if bypass_cache:
+        # Direct providers retain live inputs without a complete capture identity.
+        # Neither an L1 hit nor a persistent artifact may skip preparation.
+        if bypass_cache or any(f._external_binding is not None for f in [self, *self._get_dep_graph()[0]]):
+            if _lookup_only:
+                raise RuntimeError("Kernel capture cannot request recompilation; prepare outside capture")
             record_stats(forced_rebuilds=1)
             return build(), ordered_args, run_config
 
@@ -3424,35 +1276,50 @@ class JITFunction:
             dynamic_dims={
                 (n, i) for n, m in specialization.tensor_meta.items() for i in m.dynamic_dim_indices()
             },
-            platform=compile_kwargs["platform"],
+            platform=target_platform,
             strategy=compile_kwargs["strategy"],
             distributed_config=compile_kwargs.get("distributed_config"),
             analyze_auto_scopes_for_deps=compile_kwargs["analyze_auto_scopes_for_deps"],
             emit_source_loc=compile_kwargs["emit_source_loc"],
             memory_planner=compile_kwargs.get("memory_planner", _resolve_memory_planner(None)),
             enable_pypto_l0c_double_buffer=_resolve_enable_pypto_l0c_double_buffer(),
-            enable_buffer_ir=_resolve_enable_buffer_ir(),
-            runtime=_resolve_runtime(),
+            enable_buffer_ir=_resolve_enable_buffer_ir(compile_kwargs.get("enable_software_pipeline")),
+            enable_software_pipeline=_resolve_enable_software_pipeline(
+                compile_kwargs.get("enable_software_pipeline")
+            ),
+            runtime=runtime,
         )
+
+        if _contract is not None:
+            # Consumer identity extends the common key, not a separate kernel cache.
+            key = key._replace(compile_opts=(*(key.compile_opts or ()), ("contract", _contract.value)))
 
         with self._cache_lock:
             if cache_config.enabled:
                 from ._persistent import resolve_persistent  # noqa: PLC0415
 
+                consumer_options: dict[str, Any] = {}
+                if _contract is not None:
+                    consumer_options["contract"] = _contract
+                if _lookup_only:
+                    consumer_options["lookup_only"] = True
                 compiled = resolve_persistent(
                     self,
                     key,
                     cache_config,
                     build,
                     self._persistent_source_digest,
-                    platform=compile_kwargs["platform"],
-                    runtime_name=runtime_kind_to_name(_resolve_runtime()),
+                    platform=target_platform,
+                    runtime_name=runtime_implementation_name(runtime, target_platform),
                     distributed=self._func_type == "host",
+                    **consumer_options,
                 )
             elif key in self._cache:
                 record_stats(object_hits=1)
                 compiled = self._cache[key]
             else:
+                if _lookup_only:
+                    raise RuntimeError("Kernel specialization is not prepared; call it outside capture first")
                 compiled = self._cache[key] = build()
         return compiled, ordered_args, run_config
 
@@ -3461,33 +1328,44 @@ class JITFunction:
         state = self._get_dep_graph_state()
         functions = [self, *state.graph.deps]
         if state.persistent_source_hash is None:
-            state.persistent_source_hash = digest_record(
-                [
-                    (
-                        _python_source(fn._func),
-                        fn._func.__module__,
-                        fn._func.__qualname__,
-                        fn._func.__code__.co_filename,
-                        fn._func.__code__.co_firstlineno,
-                        fn._func_type,
-                        str(fn._level),
-                        fn._auto_scope,
-                        fn._external_core_type,
-                        fn._external_dual_aiv_dispatch,
-                        tuple(fn._external_source_paths()),
-                        tuple(fn._external_include_dirs),
-                    )
-                    for fn in functions
-                ]
-            )
-        values = []
+            records: list[Any] = [
+                (
+                    _python_source(fn._func),
+                    fn._func.__module__,
+                    fn._func.__qualname__,
+                    fn._func.__code__.co_filename,
+                    fn._func.__code__.co_firstlineno,
+                    fn._func_type,
+                    str(fn._level),
+                    fn._auto_scope,
+                    fn._external_core_type,
+                    fn._external_dual_aiv_dispatch,
+                    tuple(fn._external_source_paths()),
+                    tuple(fn._external_include_dirs),
+                )
+                for fn in functions
+            ]
+            wiring = _wrapper_call_wiring(functions, state.bindings)
+            if wiring:
+                records.append(("<wrapper-calls>", wiring))
+            state.persistent_source_hash = digest_record(records)
+        values: list[tuple[Any, ...]] = []
         for index, fn in enumerate(functions):
             namespace = func_name_lookup(fn._func)
-            for name in _constant_dependency_names(fn._func):
+            for name in _ast_analysis.constant_dependency_names(fn._func):
                 folded = free_name_source(name, namespace)
                 if folded is not None:
                     values.append((index, name, folded))
+            if fn._func_type != "extern":
+                for name, source in _arguments.eager_tensor_annotation_fingerprints(
+                    fn._func, _ast_analysis.get_func_def(fn._func)
+                ).items():
+                    values.append((index, f"<eager:{name}>", source))
+            if fn._func_type == "inline":
+                for name, source in tile_annotation_fingerprints(fn._func).items():
+                    values.append((index, f"<annotation:{name}>", source))
             if fn._func_type == "extern":
+                values.append((index, "<extern-return>", extern_return_annotation_fingerprint(fn._func)))
                 external = external_source_digest(
                     fn._external_source_paths(),
                     include_dirs=fn._external_include_dirs,
@@ -3497,49 +1375,23 @@ class JITFunction:
         return _persistent_dynamic_digest(state.persistent_source_hash, tuple(values))
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """Specialize, compile (or serve from cache), and execute on device.
+        """Compile and enqueue on the current Torch NPU stream after pypto.torch.init.
 
-        A compatible compiled object is reused in process. When persistent
-        caching is enabled, a disk hit restores generated code or complete
-        binaries; a miss specializes into ``@pl.program`` and runs passes and
-        codegen. Execution publishes missing binaries automatically. Diagnostic
-        and explicit output requests bypass lookup and insertion on every call.
-
-        The compiled kernel is then executed on the NPU device with the given
-        torch tensor arguments (Triton-like API).
-
-        A ``config=RunConfig(...)`` keyword argument is consumed here rather
-        than passed to the decorated function: its compile-side fields
-        (``strategy``, ``dump_passes``, diagnostics, ...) are forwarded to
-        ``ir.compile()`` via ``RunConfig.compile_kwargs``, and its
-        runtime fields drive on-device execution.  ``strategy`` also takes
-        part in the cache key so artifacts compiled under different strategy
-        values never share a cache entry.
-
-        Args:
-            *args: Positional arguments matching the decorated function's params.
-            **kwargs: Keyword arguments.  A ``config`` keyword, if present, is
-                a ``RunConfig`` and is consumed by
-                the JIT machinery (not forwarded to the decorated function).
-
-        Returns:
-            ``None`` for in-place calls (output tensors modified on device),
-            or ``torch.Tensor`` / ``tuple[torch.Tensor, ...]`` for return-style
-            calls. Per-run on-device timing is no longer surfaced as an
-            attribute — read it from the runtime's ``[STRACE]`` log markers
-            (simpler PR #1177).
+        Every Out/InOut buffer must be supplied. Returns aliases of caller tensors
+        without waiting for the queued callback or device work. Optional ``config``
+        is a CompileOptions; process initialization owns execution settings.
+        Use ``op.compile(...)(...)`` for explicit program execution.
         """
-        compiled, ordered_args, run_config = self._resolve_compiled(args, kwargs)
-        if run_config is not None:
-            return compiled(*ordered_args, config=run_config)
-        return compiled(*ordered_args)
+        from ._kernel import invoke_jit  # noqa: PLC0415
+
+        return invoke_jit(self, args, kwargs)
 
     def compile(self, *args: Any, **kwargs: Any) -> Any:
         """Specialize + compile for the shape/dtype combination implied by *args*,
         and return the underlying ``CompiledProgram``.
 
-        Same specialization / cache pipeline as ``__call__``, minus the
-        on-device dispatch. Use this when you want to drive execution through
+        Shares specialization and cache infrastructure with ``__call__``, but
+        requests the PROGRAM contract and uses a separate cache entry. Use this to drive execution through
         the runtime worker API directly:
 
         - ``pypto.runtime.ChipWorker.run`` / ``register``
@@ -3549,12 +1401,12 @@ class JITFunction:
 
         ``config=RunConfig(...)`` is still consumed (and its compile-side
         knobs forwarded to ``ir.compile()``) so the returned
-        ``CompiledProgram`` honours the same options as a direct
-        ``kernel(*args, config=...)`` call. Runtime-side fields on the
+        ``CompiledProgram`` honours its compilation options. Direct kernel
+        calls instead accept ``CompileOptions`` and require Torch initialization. Runtime-side fields on the
         ``RunConfig`` (``device_id``, DFX flags, ...) do not apply here —
         they affect dispatch, not the compiled artefact.
 
-        Subsequent calls (either ``__call__`` or [`compile`][pypto.language.JITFunction.compile]) with the
+        Subsequent [`compile`][pypto.language.JITFunction.compile] calls with the
         same specialization and compatible cache policy return the same
         ``CompiledProgram`` instance. With persistence enabled, a disk-restored
         object has ``program is None``; disable persistence when IR is required.
@@ -3596,7 +1448,9 @@ class JITFunction:
             ):
                 ...
 
-            worker = ChipWorker(config=RunConfig(platform="a2a3"))
+            from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
+
+            worker = ChipWorker(config=RunConfig(execution_mode=ExecutionMode.ONBOARD))
 
             # From sample tensors (shape/dtype read; contents ignored):
             compiled = my_kernel.compile(sample_x, sample_w, sample_out, 128)
@@ -3747,7 +1601,7 @@ class JITFunction:
         return order. A caller that materialises tensors for this kernel uses
         it to decide which of them are results to validate.
         """
-        out_params, inout_params, _, _, _ = _classify_params(_get_func_def(self._func))
+        out_params, inout_params, _, _, _ = _classify_params(_ast_analysis.get_func_def(self._func))
         written = set(out_params) | set(inout_params)
         return tuple(p for p in self._param_names() if p in written)
 
@@ -3823,7 +1677,7 @@ class JITFunction:
         artifacts (orchestration C++, kernel MLIR).
 
         ``per_func_dyn`` is the per-function effective DynDim map computed in
-        ``_bind_args``; reused here so ``_resolve_dep_call_metadata``
+        ``_bind_args``; reused here so ``resolve_dep_call_metadata``
         doesn't re-walk the dep graph on every cache miss.
 
         ``ir_compile_kwargs`` are forwarded verbatim to ``ir.compile()`` —
@@ -3835,16 +1689,40 @@ class JITFunction:
         """
         from pypto.ir.compile import compile as ir_compile  # noqa: PLC0415
 
+        contract = ir_compile_kwargs.pop("_contract", None)
+        preflight = ir_compile_kwargs.pop("_preflight", None)
         contexts = self._build_contexts(tensor_meta, scalar_dtypes, constexpr_values, per_func_dyn)
         class_name = f"_jit_{self.__name__}"
+        if any(ctx.external_binding is not None for ctx in contexts):
+            if ir_compile_kwargs.get("output_dir") is None:
+                ir_compile_kwargs["output_dir"] = make_default_output_dir(class_name)
+            platform = _platform_string(
+                ir_compile_kwargs["backend_type"], ir_compile_kwargs["execution_mode"]
+            )
+            runtime = ir_compile_kwargs.get("runtime", _resolve_runtime())
+            for ctx in contexts:
+                if ctx.external_binding is not None:
+                    ctx.external_binding.prepare(ctx, platform, runtime, ir_compile_kwargs["output_dir"])
         specializer = Specializer(class_name, contexts)
         source = specializer.specialize()
         rename_map = specializer.rename_map
         try:
             parsed = pl.parse(source, filename=self._diagnostic_filename, source_map=specializer.source_map)
+            if preflight is not None:
+                preflight(parsed)
             skip_ptoas = not _ptoas_available()
             if ir_compile_kwargs.get("output_dir") is None:
                 ir_compile_kwargs["output_dir"] = make_default_output_dir(parsed.name)
+            if contract is not None:
+                from pypto.ir.compile import _compile_artifact  # noqa: PLC0415
+
+                return _compile_artifact(
+                    parsed,
+                    contract=contract,
+                    skip_ptoas=skip_ptoas,
+                    _explicit_comm_contexts=contract is ArtifactExecutionMode.KERNEL,
+                    **ir_compile_kwargs,
+                )
             return ir_compile(parsed, skip_ptoas=skip_ptoas, **ir_compile_kwargs)
         except Exception as exc:
             rewritten = _rewrite_jit_error(exc, rename_map)
@@ -3880,6 +1758,8 @@ class JITFunction:
     ) -> tuple[Any, dict[str, str]]:
         """Return the parsed pre-pass program and specializer rename map."""
         contexts = self._build_contexts(tensor_meta, scalar_dtypes, constexpr_values, per_func_dyn)
+        if any(ctx.external_binding is not None for ctx in contexts):
+            raise ValueError("Provider bindings require compile() with an explicit target platform")
         class_name = f"_jit_{self.__name__}"
         specializer = Specializer(class_name, contexts)
         source = specializer.specialize()
@@ -3908,7 +1788,7 @@ class JITFunction:
           each dep is built using its actual caller's resolved metadata.
           For nested deps the caller may itself be another dep, not the
           entry. DynDim entries inside the metas propagate naturally as
-          metas are forwarded into deps via ``_resolve_dep_call_metadata``.
+          metas are forwarded into deps via ``resolve_dep_call_metadata``.
         - Each context's ``dep_names`` is the set of JIT deps that the
           context's function *directly* calls, named as its source calls
           them. The body transformer uses this — plus ``dep_func_names``,
@@ -3920,23 +1800,29 @@ class JITFunction:
         The returned list is in leaf-first order (deps before their
         callers) so the generated source defines callees before callers.
         """
-        _, callers_by_id, callees_by_id, _ = self._get_dep_graph()
+        deps, callers_by_id, callees_by_id, _ = self._get_dep_graph()
+        if any(dep._func_type == "extern" for dep in [self, *deps]):
+            return _build_signature_contexts(
+                self,
+                tensor_meta,
+                scalar_dtypes,
+                constexpr_values,
+                per_func_dyn,
+                discover=_discover_dep_bindings,
+                allocate_names=_allocate_generated_names,
+                resolve_peers=_resolve_peer_func_names,
+            )
         empty_dyn: dict[str, dict[int, DynDim]] = {}
 
-        # Map each Python function id → its JIT ``_func_type`` so meta
-        # resolution downstream can gate dep discovery on the caller's type
-        # (a host orchestrator additionally admits ``orchestration`` deps).
         # Expand the graph into one generated function per compile-time binding.
         # A dep called with two different ``pl.constexpr`` values is two
         # functions here, not an error. The same walk backs the cache key, so
         # the two cannot disagree.
         plan = self._resolve_constexpr_bindings(constexpr_values)
-        entry_key: _VariantKey = (id(self._func), _freeze_binding(constexpr_values))
-
-        func_type_by_id: dict[int, str] = {id(self._func): self._func_type}
-        for key in plan.order:
-            jit_func = plan.jit_func[key]
-            func_type_by_id[id(jit_func._func)] = jit_func._func_type
+        entry_key: _call_binding.VariantKey = (
+            id(self),
+            _call_binding.freeze_binding(constexpr_values),
+        )
 
         # One generated ``@pl.function`` name per variant, unique across the
         # program. Two names can collide for two reasons: two distinct deps
@@ -3952,8 +1838,8 @@ class JITFunction:
         # body can now call one name at two constants and must reach a different
         # generated function at each site. ``dep_func_names`` keeps the
         # per-name view for the single-binding case, where every ordinal agrees.
-        dep_func_names_by_variant: dict[_VariantKey, dict[str, str]] = {}
-        dep_call_variants_by_variant: dict[_VariantKey, dict[tuple[str, int], str]] = {}
+        dep_func_names_by_variant: dict[_call_binding.VariantKey, dict[str, str]] = {}
+        dep_call_variants_by_variant: dict[_call_binding.VariantKey, dict[tuple[str, int], str]] = {}
         for caller_key, targets in plan.call_targets.items():
             first_by_name: dict[str, str] = {}
             reached_by_name: dict[str, set[str]] = {}
@@ -3976,8 +1862,10 @@ class JITFunction:
         # Walk caller-first (reverse of leaf-first order) so each variant's
         # caller metadata is already resolved when we get to it; collect
         # contexts caller-first, then reverse to restore leaf-first emit order.
+        peer_names_by_variant, ambiguous_peer_scopes = _resolve_peer_func_names(plan, gen_names)
+
         resolved: dict[
-            _VariantKey,
+            _call_binding.VariantKey,
             tuple[
                 dict[str, TensorMeta],
                 dict[str, DataType],
@@ -3997,9 +1885,11 @@ class JITFunction:
                         tensor_meta=tensor_meta,
                         scalar_dtypes=scalar_dtypes,
                         constexpr_values=constexpr_values,
-                        dep_names=callees_by_id[id(self._func)],
+                        dep_names=callees_by_id[id(self)],
                         dep_func_names=dep_func_names_by_variant.get(key, {}),
                         dep_call_variants=dep_call_variants_by_variant.get(key, {}),
+                        peer_func_names=peer_names_by_variant.get(key, {}),
+                        peer_func_scope_ambiguous=key in ambiguous_peer_scopes,
                         auto_scope=self._auto_scope,
                     )
                 )
@@ -4013,24 +1903,26 @@ class JITFunction:
                 caller_key, dep_call_name, call_node = origin
             else:
                 # No call node to pin to (see the fallback in
-                # ``_expand_constexpr_variants``); resolve as before variants
+                # ``expand_constexpr_variants``); resolve as before variants
                 # existed, from the first recorded caller.
-                caller_obj, dep_call_name = callers_by_id[id(dep._func)][0]
+                caller_obj, dep_call_name = callers_by_id[id(dep)][0]
                 caller_key = next((other for other in resolved if other[0] == id(caller_obj)), entry_key)
                 call_node = None
-            caller_func = plan.jit_func[caller_key]._func
+            caller = plan.jit_func[caller_key]
+            caller_func = caller._func
             c_meta, c_sd = resolved[caller_key]
-            caller_ftype = func_type_by_id.get(id(caller_func), "orchestration")
-            dep_meta, dep_sd = _resolve_dep_call_metadata(
+            dep_meta, dep_sd = _tensor_meta.resolve_dep_call_metadata(
                 dep,
                 caller_func,
                 c_meta,
                 c_sd,
-                per_func_dyn.get(id(dep._func), empty_dyn),
-                caller_func_type=caller_ftype,
+                per_func_dyn.get(id(dep), empty_dyn),
+                caller_func_type=caller._func_type,
                 dep_call_name=dep_call_name,
                 call_node=call_node,
                 caller_constexpr=plan.binding[caller_key],
+                discover_deps=_discover_dep_bindings,
+                caller_identity=id(caller),
             )
             resolved[key] = (dep_meta, dep_sd)
             contexts.append(
@@ -4042,15 +1934,25 @@ class JITFunction:
                     tensor_meta=dep_meta,
                     scalar_dtypes=dep_sd,
                     constexpr_values=plan.binding[key],
-                    dep_names=callees_by_id[id(dep._func)],
+                    dep_names=callees_by_id[id(dep)],
                     dep_func_names=dep_func_names_by_variant.get(key, {}),
                     dep_call_variants=dep_call_variants_by_variant.get(key, {}),
+                    peer_func_names=peer_names_by_variant.get(key, {}),
+                    peer_func_scope_ambiguous=key in ambiguous_peer_scopes,
                     auto_scope=dep._auto_scope,
                     external_core_type=dep._external_core_type,
                     external_aic_source=dep._external_aic_source,
                     external_aiv_source=dep._external_aiv_source,
                     external_dual_aiv_dispatch=dep._external_dual_aiv_dispatch,
                     external_include_dirs=dep._external_include_dirs,
+                    requires_return_contract=key in plan.submitted,
+                    return_metas=(
+                        _tensor_meta.specialized_return_metas(
+                            dep, dep_meta, plan.binding[key], _discover_dep_bindings
+                        )
+                        if key in plan.submitted and dep._func_type != "extern"
+                        else None
+                    ),
                 )
             )
         contexts.reverse()
@@ -4065,7 +1967,28 @@ class JITFunction:
 # ---------------------------------------------------------------------------
 
 
-def _discover_dep_bindings(func: Any, caller_func_type: str = "orchestration") -> list[_DepBinding]:
+def _resolve_jit_hook(value: object) -> JITFunction | None:
+    """Keep legacy hook discovery separate from provider compilation.
+
+    Hooks return a stable JIT object. Its ordinary extern path (or a deferred
+    builder) owns compilation; discovery does not receive a target or signature.
+    """
+    if isinstance(value, JITFunction):
+        return value
+    hook = getattr(value, "__pypto_jit__", None)
+    if hook is None:
+        return None
+    if not callable(hook):
+        raise TypeError("__pypto_jit__: expected a callable hook")
+    result = hook()
+    if not isinstance(result, JITFunction):
+        raise TypeError(f"__pypto_jit__: expected JITFunction, got {type(result).__name__}")
+    return result
+
+
+def _discover_dep_bindings(
+    func: Any, caller_func_type: str = "orchestration"
+) -> list[_call_binding.DepBinding]:
     """Discover JIT dep functions called by ``func``, with their call names.
 
     Scans the function's AST for bare function calls, then resolves each name
@@ -4086,32 +2009,42 @@ def _discover_dep_bindings(func: Any, caller_func_type: str = "orchestration") -
     Only top-level (non-method) calls are considered. The returned list
     preserves the order in which deps first appear in the source.
     """
-    func_def = _get_func_def(func)
+    func_def = _ast_analysis.get_func_def(func)
 
-    called_names = _collect_all_called_names(func_def)
+    called_names = _ast_analysis.collect_all_called_names(func_def)
 
     all_vars = func_name_lookup(func)
 
-    allowed_dep_types: set[str] = {"incore", "inline", "opaque", "extern", "graph"}
+    allowed_dep_types: set[str] = {"incore", "aiv", "inline", "opaque", "extern", "graph"}
     if caller_func_type == "host":
         allowed_dep_types.add("orchestration")
 
-    deps: list[_DepBinding] = []
+    deps: list[_call_binding.DepBinding] = []
     seen: set[str] = set()
+    local_names = _ast_analysis.body_local_names(func)
     for name in called_names:
-        obj = all_vars.get(name)
+        value = all_vars.get(name)
+        obj = _resolve_jit_hook(value)
+        if obj is None and name not in local_names:
+            from .external.discovery import discover_jit  # noqa: PLC0415
+
+            obj = discover_jit(value)
         if isinstance(obj, JITFunction) and obj._func_type in allowed_dep_types and name not in seen:
-            deps.append(_DepBinding(call_name=name, dep=obj))
+            deps.append(_call_binding.DepBinding(call_name=name, dep=obj))
             seen.add(name)
     return deps
 
 
-def _discover_deps(func: Any, caller_func_type: str = "orchestration") -> list[JITFunction]:
+# Cross-module private helper: the test suite (tests/ut/jit/test_decorator.py) reaches
+# it by underscore import; pyright's unused analysis discounts cross-module refs.
+def _discover_deps(  # pyright: ignore[reportUnusedFunction]
+    func: Any, caller_func_type: str = "orchestration"
+) -> list[JITFunction]:
     """Discover JIT dep functions called by ``func``, dropping their call names.
 
     Thin view over :func:`_discover_dep_bindings` for callers that only need
     the functions themselves. Anything that has to find the call site in the
-    caller's source must use the bindings instead — see ``_DepBinding``.
+    caller's source must use the bindings instead — see ``DepBinding``.
     """
     return [binding.dep for binding in _discover_dep_bindings(func, caller_func_type)]
 
@@ -4168,6 +2101,151 @@ def _allocate_generated_names(items: Sequence[tuple[Any, JITFunction]]) -> dict[
     return names
 
 
+class _PeerFunctionBindings(Mapping[str, str | None]):
+    """Resolve a symbolic name against at most two generated peer members."""
+
+    def __init__(
+        self,
+        local: Mapping[str, str | None],
+        members: tuple[tuple[frozenset[str], str], ...],
+    ) -> None:
+        self._local = local
+        self._members = members
+
+    def __getitem__(self, name: str) -> str | None:
+        matches = {generated for aliases, generated in self._members if name in aliases}
+        if name in self._local:
+            local = self._local[name]
+            if local is None:
+                return None
+            matches.add(local)
+        if not matches:
+            raise KeyError(name)
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    def __iter__(self) -> Iterator[str]:
+        seen = set(self._local)
+        yield from self._local
+        for aliases, _ in self._members:
+            for name in aliases:
+                if name not in seen:
+                    seen.add(name)
+                    yield name
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def __bool__(self) -> bool:
+        # Specialization checks truthiness per helper. Never enumerate aliases
+        # there; iteration and exact length are only needed by Mapping clients.
+        return bool(self._members) or bool(self._local)
+
+
+def _reachable_peer_members(
+    plan: _call_binding.VariantPlan, gen_names: Mapping[_call_binding.VariantKey, str]
+) -> dict[_call_binding.VariantKey, frozenset[str] | None]:
+    """Summarize inline launch wrappers with at most two peers, or invalid None."""
+    summaries: dict[_call_binding.VariantKey, frozenset[str] | None] = {}
+    for key in plan.order:
+        function = plan.jit_func[key]
+        if function._level in (_ir.Level.AIC, _ir.Level.AIV):
+            # Core bodies may call initializers; they remain terminal members.
+            summaries[key] = frozenset((gen_names[key],))
+            continue
+        members: set[str] = set()
+        if function._func_type == "inline" or function._level == _ir.Level.CORE_GROUP:
+            for callee in plan.call_targets.get(key, {}).values():
+                target = plan.jit_func[callee]
+                if target._func_type != "inline" and target._level not in (_ir.Level.AIC, _ir.Level.AIV):
+                    continue
+                child = summaries.get(callee, frozenset())
+                if child is None:
+                    summaries[key] = None
+                    break
+                members.update(child)
+                if len(members) > 2:
+                    summaries[key] = None
+                    break
+        if key not in summaries:
+            summaries[key] = frozenset(members)
+    return summaries
+
+
+def _merge_peer_binding(bindings: dict[str, str | None], name: str, generated: str) -> None:
+    bindings[name] = generated if name not in bindings or bindings[name] == generated else None
+
+
+def _resolve_peer_func_names(
+    plan: _call_binding.VariantPlan,
+    gen_names: Mapping[_call_binding.VariantKey, str],
+) -> tuple[
+    dict[_call_binding.VariantKey, Mapping[str, str | None]],
+    set[_call_binding.VariantKey],
+]:
+    """Resolve Group peers through inline calls in O(nodes + edges) time."""
+    summaries = _reachable_peer_members(plan, gen_names)
+    variants_by_name = {name: key for key, name in gen_names.items()}
+    aliases = {
+        gen_names[key]: {function.__name__}
+        for key, function in plan.jit_func.items()
+        if function._level in (_ir.Level.AIC, _ir.Level.AIV)
+    }
+    for targets in plan.call_targets.values():
+        for (call_name, _), callee in targets.items():
+            if gen_names[callee] in aliases:
+                aliases[gen_names[callee]].add(call_name)
+    member_aliases = {name: frozenset(names) for name, names in aliases.items()}
+    bindings_by_scope: dict[tuple[str, ...], dict[str, str | None]] = {}
+    scopes: dict[_call_binding.VariantKey, tuple[str, ...] | None] = {}
+
+    def merge_scope(key: _call_binding.VariantKey, scope: tuple[str, ...] | None) -> None:
+        if key not in scopes:
+            scopes[key] = scope
+        elif scopes[key] != scope:
+            scopes[key] = None
+
+    for group_key in plan.call_targets:
+        if plan.jit_func[group_key]._level != _ir.Level.CORE_GROUP:
+            continue
+        members = summaries[group_key]
+        if not members:
+            # Invalid multi-peer Groups retain their downstream diagnostics.
+            continue
+        scope = tuple(sorted(members))
+        bindings = bindings_by_scope.setdefault(scope, {})
+        merge_scope(group_key, scope)
+        for name in scope:
+            member = variants_by_name[name]
+            _merge_peer_binding(bindings, plan.jit_func[member].__name__, name)
+            merge_scope(member, scope)
+
+    # The plan is leaf-first. Propagate compact scopes caller-first through
+    # launch wrappers and core initializers, visiting each call edge once.
+    for caller in reversed(plan.order):
+        if caller not in scopes:
+            continue
+        scope = scopes[caller]
+        for (call_name, _), callee in plan.call_targets.get(caller, {}).items():
+            if plan.jit_func[callee]._func_type == "inline":
+                merge_scope(callee, scope)
+            elif scope is not None and gen_names[callee] in scope:
+                _merge_peer_binding(bindings_by_scope[scope], call_name, gen_names[callee])
+
+    # Share alias sets and views instead of copying growing alias maps down
+    # shared wrapper chains. Lookup and truthiness examine at most two peers.
+    names_by_scope = {
+        scope: _PeerFunctionBindings(local, tuple((member_aliases[name], name) for name in scope))
+        for scope, local in bindings_by_scope.items()
+    }
+    peer_names_by_variant: dict[_call_binding.VariantKey, Mapping[str, str | None]] = {
+        key: names_by_scope[scope] for key, scope in scopes.items() if scope is not None
+    }
+    # Shared arithmetic helpers remain valid. An actual peer import
+    # diagnoses ambiguity after ordinary body specialization.
+    ambiguous = {key for key, scope in scopes.items() if scope is None}
+    return peer_names_by_variant, ambiguous
+
+
 # ---------------------------------------------------------------------------
 # _JITDecorator — supports @jit, @jit.incore, @jit.incore(level=...)
 # ---------------------------------------------------------------------------
@@ -4179,7 +2257,7 @@ _AUTO_SCOPE_UNSET: Any = object()
 
 
 class _SubFunctionDecorator:
-    """Sub-decorator factory for ``@jit.<kind>`` (host / incore / inline / opaque).
+    """Sub-decorator factory for ``@jit.<kind>`` (host / incore / inline / opaque / graph).
 
     Every kind supports both ``@jit.kind`` (bare) and ``@jit.kind()`` (parens).
     Only ``incore`` honors a ``level=`` kwarg; passing it to other kinds raises.
@@ -4190,16 +2268,17 @@ class _SubFunctionDecorator:
     See `_JITDecorator` for the kind semantics:
       - ``host``    → HOST Orchestrator entry (specialized to
         ``@pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)``).
-      - ``incore``  → ``FunctionType.InCore`` (separate IR function, ``level`` selectable).
+      - ``incore``  → ``FunctionType.InCore`` by default; explicit AIC/AIV
+        levels select those core kinds, and CORE_GROUP selects a co-scheduled Group.
       - ``inline``  → ``FunctionType.Inline`` (spliced at every call site by the
         ``InlineFunctions`` IR pass).
       - ``opaque``  → ``FunctionType.Opaque`` (separate IR function; may wrap
         orchestration loops and ``pl.at`` scopes).
-      - ``graph``   → ``FunctionType.Graph`` (a recordable orchestration
-        fragment; the host_build_graph runtime records its task topology on the
-        first call and replays it after, so N calls cost one graph build rather
-        than N). Requires ``RuntimeKind.HOST_BUILD_GRAPH`` — compile under a
-        ``PassContext(runtime=...)``, or ``LegalizeGraphBoundary`` rejects it.
+      - ``graph``   → ``FunctionType.Graph`` (an orchestration fragment that
+        ``host_build_graph`` records and replays). With
+        ``tensormap_and_ringbuffer``, ordinary Graph calls inline the body and
+        submit its tasks on every execution. An explicit ``pl.submit`` of the
+        fragment requires ``host_build_graph``.
     """
 
     def __init__(self, func_type: str, *, allow_level: bool, allow_auto_scope: bool = False) -> None:
@@ -4218,10 +2297,12 @@ class _SubFunctionDecorator:
             )
         resolved_auto_scope = True if auto_scope is _AUTO_SCOPE_UNSET else auto_scope
         if func is None:
-            return lambda f: JITFunction(
-                f, func_type=self._func_type, level=level, auto_scope=resolved_auto_scope
-            )
-        return JITFunction(func, func_type=self._func_type, level=None, auto_scope=resolved_auto_scope)
+
+            def _deferred(f: Callable[..., Any]) -> JITFunction:
+                return JITFunction(f, func_type=self._func_type, level=level, auto_scope=resolved_auto_scope)
+
+            return _deferred
+        return JITFunction(func, func_type=self._func_type, level=level, auto_scope=resolved_auto_scope)
 
 
 def _resolve_extern_source(source: str | Any, func: Any) -> str:
@@ -4305,13 +2386,15 @@ class _ExternKernelDecorator:
         self,
         func: Any = None,
         *,
-        core_type: str = "aiv",
+        core_type: str | None = None,
         source: str | Any = None,
         aic_source: str | Any = None,
         aiv_source: str | Any = None,
         dual_aiv_dispatch: bool = False,
         include_dirs: Sequence[str | os.PathLike[str]] | None = None,
     ) -> Any:
+        if core_type is None:
+            core_type = "aiv"
         if core_type not in ("aic", "aiv", "mixed"):
             raise ValueError(f"@pl.jit.extern core_type must be 'aic', 'aiv', or 'mixed', got {core_type!r}")
         if dual_aiv_dispatch and core_type != "mixed":
@@ -4355,8 +2438,11 @@ class _JITDecorator:
 
         @pl.jit                               # entry-point (Orchestration)
         @pl.jit.host                          # entry-point (HOST Orchestrator)
+        @pl.jit.aiv                           # explicit AIV sub-function
         @pl.jit.incore                        # InCore sub-function
-        @pl.jit.incore(level=pl.Level.AIC)   # InCore with explicit level
+        @pl.jit.incore(level=pl.Level.AIC)     # explicit Cube function
+        @pl.jit.incore(level=pl.Level.AIV)     # explicit Vector function
+        @pl.jit.incore(level=pl.Level.CORE_GROUP)  # co-scheduled AIC/AIV group
         @pl.jit.inline                        # Inline sub-function (spliced at call site)
         @pl.jit.opaque                        # Opaque sub-function (separate IR function)
 
@@ -4371,6 +2457,7 @@ class _JITDecorator:
     def __init__(self) -> None:
         self.host = _SubFunctionDecorator("host", allow_level=False, allow_auto_scope=True)
         self.incore = _SubFunctionDecorator("incore", allow_level=True)
+        self.aiv = _SubFunctionDecorator("aiv", allow_level=False)
         self.inline = _SubFunctionDecorator("inline", allow_level=False, allow_auto_scope=True)
         self.opaque = _SubFunctionDecorator("opaque", allow_level=False)
         self.graph = _SubFunctionDecorator("graph", allow_level=False)
@@ -4385,7 +2472,11 @@ class _JITDecorator:
         them by hand with ``with pl.scope()``.
         """
         if func is None:
-            return lambda f: JITFunction(f, func_type="orchestration", level=None, auto_scope=auto_scope)
+
+            def _deferred(f: Callable[..., Any]) -> JITFunction:
+                return JITFunction(f, func_type="orchestration", level=None, auto_scope=auto_scope)
+
+            return _deferred
         return JITFunction(func, func_type="orchestration", level=None, auto_scope=auto_scope)
 
 

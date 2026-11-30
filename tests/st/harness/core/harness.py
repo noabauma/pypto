@@ -32,7 +32,7 @@ from pypto.runtime.tensor_spec import ScalarSpec
 # Pre-defined platform parameter lists for @pytest.mark.parametrize.
 #
 # A platform string is one of "a2a3", "a5", "a2a3sim", "a5sim".  The architecture
-# prefix selects the backend (Ascend910B / Ascend950) and the optional ``sim``
+# prefix selects the backend (Ascend910 / Ascend950) and the optional ``sim``
 # suffix toggles between simulator and on-board (real chip) execution.
 #
 # Filtering happens in two layers:
@@ -67,8 +67,8 @@ SIM_PLATFORMS = [pytest.param(p, id=p) for p in SIM_PLATFORM_IDS]
 ONBOARD_PLATFORMS = [pytest.param(p, id=p) for p in ONBOARD_PLATFORM_IDS]
 
 _PLATFORM_TO_BACKEND: dict[str, BackendType] = {
-    "a2a3": BackendType.Ascend910B,
-    "a2a3sim": BackendType.Ascend910B,
+    "a2a3": BackendType.Ascend910,
+    "a2a3sim": BackendType.Ascend910,
     "a5": BackendType.Ascend950,
     "a5sim": BackendType.Ascend950,
 }
@@ -89,8 +89,9 @@ class DataType(Enum):
     FP32 = "fp32"
     FP16 = "fp16"
     FP8E4M3FN = "fp8e4m3fn"
+    FP8E5M2 = "fp8e5m2"
     FP8E8M0 = "fp8e8m0"
-    FP4 = "fp4"
+    FP4E2M1X2 = "fp4e2m1x2"
     INT32 = "int32"
     UINT32 = "uint32"
     INT16 = "int16"
@@ -121,8 +122,9 @@ class DataType(Enum):
 
         optional_name = {
             DataType.FP8E4M3FN: "float8_e4m3fn",
+            DataType.FP8E5M2: "float8_e5m2",
             DataType.FP8E8M0: "float8_e8m0fnu",
-            DataType.FP4: "float4_e2m1fn_x2",
+            DataType.FP4E2M1X2: "float4_e2m1fn_x2",
         }[self]
         optional_dtype = getattr(torch, optional_name, None)
         if not isinstance(optional_dtype, torch.dtype):
@@ -210,7 +212,7 @@ class PTOTestCase(ABC):
         strategy: OptimizationStrategy | None = None,
         memory_planner: MemoryPlanner | None = None,
         enable_pypto_l0c_double_buffer: bool | None = None,
-        enable_buffer_ir: bool = False,
+        enable_buffer_ir: bool = True,
     ):
         """Initialize test case.
 
@@ -231,7 +233,8 @@ class PTOTestCase(ABC):
                 If None, falls back to ``get_memory_planner()`` (which returns
                 None, deferring to ir.compile's PYPTO default).
             enable_buffer_ir: Use and verify the staged Buffer pipeline in
-                inline and precompiled runs. Defaults to false.
+                inline and precompiled runs. Defaults to true; pass False
+                to keep the legacy Tile path.
         """
         self.config = config or RunConfig()
         self._override_platform = platform

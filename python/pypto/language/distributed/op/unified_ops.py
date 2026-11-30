@@ -31,7 +31,7 @@ from pypto.pypto_core.ir import AtomicType, Call, Expr
 from ..typing.distributed_tensor import DistributedTensor
 from . import tensor_ops as _tensor
 from . import tile_ops as _tile
-from .system_ops import get_comm_ctx, nranks, rank, world_size
+from .system_ops import get_comm_ctx, nranks, num_workers, rank, world_size
 from .tensor_ops import alloc_window_buffer, window
 from .tile_ops import remote_load
 
@@ -39,6 +39,7 @@ __all__ = [
     "alloc_window_buffer",
     "get_comm_ctx",
     "nranks",
+    "num_workers",
     "rank",
     "remote_load",
     "remote_store",
@@ -88,6 +89,8 @@ def remote_store(
     # Raw ir.Expr (printer round-trip, hand-built IR): dispatch on the IR type.
     # An unrecognised operand falls through to the tensor form, whose deducer
     # produces the diagnostic naming both entry points.
-    if isinstance(src, Expr) and isinstance(src.type, _ir.TileType):
+    # Provably true under the declared union once the Tile and Tensor arms have
+    # returned, but a deliberate dispatch guard: hand-built operands reach here.
+    if isinstance(src, Expr) and isinstance(src.type, _ir.TileType):  # pyright: ignore[reportUnnecessaryIsInstance]
         return _tile.remote_store(src, target, peer, offsets, atomic=atomic)
     return _tensor.remote_store(src, target, peer, offsets, atomic=atomic)

@@ -10,6 +10,7 @@
 """Runtime scope context managers and submit primitive for the PyPTO Language DSL."""
 
 from enum import Enum
+from types import TracebackType
 from typing import Any
 
 
@@ -65,7 +66,12 @@ class scope:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool:
         return False
 
 
@@ -116,7 +122,12 @@ class manual_scope:
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool:
         return False
 
 
@@ -201,6 +212,11 @@ def submit(*args: Any, **kwargs: Any) -> Any:
     ``deps=`` (the parser enforces this where statically provable), so the
     dispatch-point read observes the current value.
 
+    The optional ``calendar_hash=<int-expr>`` kwarg is valid when submitting a
+    ``@pl.jit.graph`` / ``FunctionType.Graph`` callee and passes an explicit
+    ``uint64_t`` bucket ID to A5 Graph Calendar online PGO via
+    ``simpler::hbg::GraphSubmitOptions``.
+
     The return annotation is ``Any`` (not ``NoReturn``) because the parser
     intercepts the call and binds a 2-tuple to the LHS — downstream code
     that does ``out, tid = pl.submit(...)`` would not type-check under
@@ -253,4 +269,40 @@ def spmd_submit(*args: Any, **kwargs: Any) -> Any:
     )
 
 
-__all__ = ["ScopeMode", "manual_scope", "scope", "submit", "spmd_submit"]
+class reg_scope:
+    """Implicitly capture inputs for a non-nested A5 register region.
+
+    Register and local scalar values cannot escape; store results can.
+    ``auto_sync=False`` disables PTOAS automatic intra-scope memory barriers;
+    callers must supply necessary ordering with ``pl.reg.mem_bar``.
+    """
+
+    def __init__(self, *, auto_sync: bool = True) -> None:
+        if type(auto_sync) is not bool:
+            raise TypeError("reg_scope auto_sync must be a compile-time bool")
+
+    def __enter__(self) -> None:
+        raise RuntimeError("pl.reg_scope() is only valid inside a parsed PyPTO function")
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+
+class simt_scope:
+    """Run a scalar body on a static three-dimensional SIMT thread block.
+
+    Captured storage remains owned by the enclosing AIV function. Scalar
+    bindings created or assigned in this region are private to each thread.
+    """
+
+    def __init__(self, *, dims: tuple[int, int, int]) -> None:
+        self.dims = dims
+
+    def __enter__(self) -> None:
+        raise RuntimeError("pl.simt_scope() is only valid inside a parsed PyPTO function")
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+
+__all__ = ["ScopeMode", "manual_scope", "reg_scope", "simt_scope", "scope", "submit", "spmd_submit"]

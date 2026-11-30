@@ -15,12 +15,13 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union, cast, overload
 
 if TYPE_CHECKING:
-    from pypto.language.typing import Array, Scalar, Tensor, Tile
+    from pypto.language.typing import Array, Tensor, Tile
     from pypto.pypto_core import ir
 
+from pypto.language.typing.scalar import Scalar
 from pypto.pypto_core import ir as _ir
 
-from .optimizations import Optimization
+from .constructs.optimizations import Optimization
 
 # Range argument type: int literal or Scalar variable
 RangeArg = Union[int, "Scalar"]
@@ -138,18 +139,22 @@ def _make_range_iterator(
 ) -> RangeIterator[Scalar] | RangeIterator[tuple[Scalar, tuple[Any, ...]]]:
     """Shared implementation for range(), parallel(), unroll(), and pipeline()."""
     if pipeline_stages is not None:
-        if not isinstance(pipeline_stages, int) or isinstance(pipeline_stages, bool) or pipeline_stages < 1:
+        # bool is an int subclass and must not pose as a stage count; the
+        # isinstance pair is a mistyped-input guard (the annotation is the contract).
+        if (
+            not isinstance(pipeline_stages, int)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or isinstance(pipeline_stages, bool)
+            or pipeline_stages < 1
+        ):
             raise ValueError(f"{func_name}() stage must be a positive integer, got {pipeline_stages!r}")
-    kwargs = {
-        "init_values": init_values,
-        "pipeline_stages": pipeline_stages,
-    }
     if len(args) == 1:
-        return RangeIterator(args[0], **kwargs)
+        return RangeIterator(args[0], init_values=init_values, pipeline_stages=pipeline_stages)
     elif len(args) == 2:
-        return RangeIterator(args[1], args[0], **kwargs)
+        return RangeIterator(args[1], args[0], init_values=init_values, pipeline_stages=pipeline_stages)
     elif len(args) == 3:
-        return RangeIterator(args[1], args[0], args[2], **kwargs)
+        return RangeIterator(
+            args[1], args[0], args[2], init_values=init_values, pipeline_stages=pipeline_stages
+        )
     else:
         raise ValueError(f"{func_name}() takes 1 to 3 positional arguments")
 
@@ -227,6 +232,75 @@ def range(
         *args,
         init_values=init_values,
         func_name="range",
+    )
+
+
+@overload
+def hardware_loop(
+    stop: RangeArg,
+    *,
+    init_values: None = None,
+) -> RangeIterator[Scalar]: ...
+
+
+@overload
+def hardware_loop(
+    stop: RangeArg,
+    *,
+    init_values: tuple[T1],
+) -> RangeIterator[tuple[Scalar, tuple[T1]]]: ...
+
+
+@overload
+def hardware_loop(
+    stop: RangeArg,
+    *,
+    init_values: tuple[T1, T2],
+) -> RangeIterator[tuple[Scalar, tuple[T1, T2]]]: ...
+
+
+@overload
+def hardware_loop(
+    stop: RangeArg,
+    *,
+    init_values: tuple[T1, T2, T3],
+) -> RangeIterator[tuple[Scalar, tuple[T1, T2, T3]]]: ...
+
+
+@overload
+def hardware_loop(
+    stop: RangeArg,
+    *,
+    init_values: tuple[T1, T2, T3, T4],
+) -> RangeIterator[tuple[Scalar, tuple[T1, T2, T3, T4]]]: ...
+
+
+@overload
+def hardware_loop(
+    stop: RangeArg,
+    *,
+    init_values: tuple[T1, T2, T3, T4, T5],
+) -> RangeIterator[tuple[Scalar, tuple[T1, T2, T3, T4, T5]]]: ...
+
+
+def hardware_loop(
+    stop: RangeArg,
+    *,
+    init_values: tuple[Any, ...] | None = None,
+) -> RangeIterator[Scalar] | RangeIterator[tuple[Scalar, tuple[Any, ...]]]:
+    """Require a Sequential hardware loop over [0, stop) with step one.
+
+    Only valid inside an enclosing ``pl.reg_scope()``, including empty loops.
+    Integer scalar stops may be dynamic without a proven range; static stops
+    must fit the unsigned counter limit. Floating-point stops are rejected.
+    Static qualification is distinct from final artifact evidence. Unsupported
+    targets fail compilation rather than silently falling back to ordinary loops.
+    Static empty loops may be removed with their initial carry values preserved.
+    """
+    return _make_range_iterator(
+        stop,
+        init_values=init_values,
+        func_name="hardware_loop",
     )
 
 
@@ -329,6 +403,10 @@ def unroll(
     Explicit init_values represent transitional SSA IR for print/parse roundtrips.
     UnrollLoops requires non-SSA input: in executable kernels use ordinary
     assignments and run UnrollLoops before ConvertToSSA.
+
+    The trip count is capped at 1024 iterations by the ``UnrollLoops`` pass
+    (``kMaxUnrollIterations``); a larger loop raises ``ValueError`` — use
+    ``range()`` (a device-side loop) for larger trip counts.
 
     Args:
         *args: Positional arguments (stop) or (start, stop) or (start, stop, step).
@@ -741,12 +819,21 @@ class GraphContext:
     a ``GraphScopeStmt``.
     """
 
-    def __init__(self, name: str, *, dumps: list[Any] | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        deps: list[Any] | None = None,
+        dumps: list[Any] | None = None,
+        calendar_hash: int | Scalar | _ir.Expr | None = None,
+    ) -> None:
         self.name = name
+        self.deps = deps
         self.dumps = dumps
+        self.calendar_hash = calendar_hash
 
-    def __enter__(self) -> None:
-        """Enter the Graph scope context."""
+    def __enter__(self) -> Any:
+        """The DSL parser binds an optional outer completion TaskId capture."""
         pass
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -754,41 +841,46 @@ class GraphContext:
         pass
 
 
-def graph(name: str, *, dumps: list[Any] | None = None) -> GraphContext:
-    """Mark a repeated region of orchestration as one recordable graph.
+def graph(
+    name: str,
+    *,
+    deps: list[Any] | None = None,
+    dumps: list[Any] | None = None,
+    calendar_hash: int | Scalar | _ir.Expr | None = None,
+) -> GraphContext:
+    """Mark an orchestration region for runtime-specific Graph lowering.
 
-    Under ``runtime="host_build_graph"`` the runtime records the region's task
-    topology the first time it executes and replays the recording on every later
-    execution. A decoder stack of N structurally identical layers therefore costs
-    one graph build instead of N, and occupies N outer task slots instead of
-    N x (tasks per layer).
+    Under ``RuntimeKind.HOST_BUILD_GRAPH``, ``OutlineGraphScopes`` extracts the
+    region into a Graph function. The runtime records its task topology on first
+    use and replays the Definition for matching configurations and boundary
+    metadata within the same orchestration run. Replay updates tensor addresses
+    and boundary scalars.
 
-    ``pl.graph`` is the in-place form of ``@pl.jit.graph``: ``OutlineGraphScopes``
-    extracts the region into a Graph function named after ``name``, so the two
-    surfaces compile to the same thing. Reach for the scope form when the region
-    is a slice of a larger orchestration body that you would rather not split into
-    a separate function; reach for the decorator when the layer is already its own
-    function.
-
-    The recorded topology is fixed after the first execution: only tensor
-    addresses and boundary scalars are refreshed per replay. ``LegalizeGraphBoundary``
-    proves that statically and rejects at compile time whatever it cannot prove —
-    it never silently degrades to a wrong answer.
+    Under ``RuntimeKind.TENSORMAP_AND_RINGBUFFER``, the compiler expands the
+    region in place. The surrounding orchestration submits the individual tasks
+    each time. The same runtime choice applies to ``@pl.jit.graph`` functions.
 
     Args:
-        name: Region name. Must be a valid Python identifier; it becomes the
-            outlined function's name and hence the runtime's graph key, so keep
-            it stable across edits.
-        dumps: Optional list literal of outer-scope tensor names to mark for
-            selective tensor dump on the Graph task itself (distinct from the
-            kernel dispatches recorded inside it) — the same surface as
-            ``pl.at(..., dumps=[...])``. This marks only this Graph launch.
-            A preceding ``pl.dump_tag(t)`` may also mark recorded kernel
-            dispatches and later consumers. The printer emits ``dumps=`` for
-            a scope carrying dump marks.
+        name: Required region name. Identifies the outlined function on HBG.
+        deps: Optional predecessor TaskIds or TaskId arrays that order the outer
+            Graph task on HBG. Specifying outer dependencies on TMR raises a
+            compile error.
+        dumps: Optional list literal of outer-scope tensor names for selective
+            tensor dumps. The marks apply to the outer Graph task on HBG and
+            follow the consuming dispatches inside the region on TMR.
+        calendar_hash: Optional integer scalar expression specifying an explicit
+            A5 Graph Calendar PGO bucket ID (including ``0``). Groups Graph
+            invocations with similar execution costs in the Worker-local
+            Calendar cache while keeping Definition identity and per-run
+            argument binding independent. Ignored on runtimes without A5
+            Calendar PGO (including TMR, where the region is inlined).
+
+    On HBG, ``with pl.graph(..., deps=[ready]) as done:`` binds ``done`` to
+    completion of the entire Graph, including its first recording. TMR rejects
+    an outer completion capture at compile time.
 
     Returns:
-        Context manager for the Graph scope.
+        Context manager for the Graph region.
 
     Raises:
         ParserSyntaxError: if written in a device-kernel body (InCore / AIC /
@@ -801,7 +893,7 @@ def graph(name: str, *, dumps: list[Any] | None = None) -> GraphContext:
         ...         h = attention(x, wq, h)
         ...         x = mlp(h, w1, x)
     """
-    return GraphContext(name, dumps=dumps)
+    return GraphContext(name, deps=deps, dumps=dumps, calendar_hash=calendar_hash)
 
 
 class SpmdContext:
@@ -863,7 +955,7 @@ class SpmdContext:
 
 
 def spmd(
-    core_num: RangeArg,
+    core_num: int | Scalar | _ir.Expr,
     *,
     sync_start: bool = False,
     name_hint: str = "",
@@ -929,7 +1021,8 @@ def spmd(
 
     Args:
         core_num: Number of blocks for SPMD dispatch. Positional; accepts a
-            Python ``int`` or any ``ir.Expr`` of integer type. Closure-captured
+            Python ``int``, a ``Scalar`` facade, or any ``ir.Expr`` of integer
+            type. Closure-captured
             integer constants and closure arithmetic are folded to ``ConstInt``
             by the parser and ``Simplify``; non-foldable expressions flow
             through to codegen unchanged. Pass
@@ -1042,8 +1135,18 @@ def spmd(
         >>> with pl.spmd(4, deps=[gate_tid], predicate=(row_count[0, 0] > 0)) as tid:
         ...     out = self.expert(x, out)
     """
-    if isinstance(core_num, bool) or not isinstance(core_num, (int, _ir.Expr)):
-        raise ValueError(f"core_num must be a positive integer or ir.Expr, got {core_num!r}")
+    # A Scalar facade (``pl.min`` and friends return Scalar) carries the
+    # count as its wrapped expression; unwrap before validation so traced
+    # bodies can size a launch off a computed count.
+    if isinstance(core_num, Scalar):
+        core_num = core_num.unwrap()
+    # bool is an int subclass and must not pose as a core count; the isinstance
+    # pair is a mistyped-input guard (the annotation is the contract).
+    if (
+        not isinstance(core_num, (int, _ir.Expr))  # pyright: ignore[reportUnnecessaryIsInstance]
+        or isinstance(core_num, bool)
+    ):
+        raise ValueError(f"core_num must be a positive int, a Scalar, or an ir.Expr, got {core_num!r}")
     if isinstance(core_num, int) and core_num <= 0:
         raise ValueError(f"core_num must be a positive integer, got {core_num!r}")
     return SpmdContext(
@@ -1115,10 +1218,12 @@ def split_aiv(n: int, *, mode: ir.SplitMode) -> SplitAivContext:
 
     Two dispatch modes:
 
-    * **Data-parallel** (``UP_DOWN`` / ``LEFT_RIGHT``): the region's vector
-      compute is **halved** on the split axis (rows / cols), so each lane
-      processes one half of every tile.
-    * **Task-parallel** (``NONE``): **no halving** — both lanes run the *full*
+    * **Data-parallel** (``UP_DOWN`` / ``LEFT_RIGHT``): explicit
+      ``pl.aiv_shard`` / ``pl.aic_gather`` split/join cross-core data along
+      rows / columns. The body is already per lane: author its compute shapes,
+      input slices and output offsets explicitly using ``aiv_id``. The compiler
+      never halves the body implicitly, including regions without a crossing.
+    * **Task-parallel** (``NONE``): boundary shapes stay unchanged; both lanes run the *full*
       body for disjoint work the author dispatches via ``aiv_id`` (e.g. an
       ``aiv_id``-strided loop). Use this when the tiles cannot be halved
       (unit dims) or a reduction must stay full-width. ``pl.aiv_shard`` /
@@ -1250,8 +1355,8 @@ def split_aiv(n: int, *, mode: ir.SplitMode) -> SplitAivContext:
         n: The AIV sub-core count. Positional; hardware-fixed at 2 (the two AIV
             lanes of one AICore). Any other value is rejected by the parser.
         mode: Required dispatch mode, no silent default. ``pl.SplitMode.NONE``
-            (task-parallel, no halving), ``pl.SplitMode.UP_DOWN`` or
-            ``pl.SplitMode.LEFT_RIGHT`` (data-parallel halving).
+            (task-parallel, boundary shapes unchanged), ``pl.SplitMode.UP_DOWN`` or
+            ``pl.SplitMode.LEFT_RIGHT`` (explicit data-parallel boundaries).
 
     Returns:
         Loop iterator for the explicit AIV-split region.
@@ -1271,11 +1376,13 @@ def split_aiv(n: int, *, mode: ir.SplitMode) -> SplitAivContext:
         >>> for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
         ...     out = pl.add(mm, bias)  # phase 2, full width on both lanes
     """
-    if isinstance(n, bool) or not isinstance(n, int):
+    # bool is an int subclass and must not pose as the lane count; the isinstance
+    # pair is a mistyped-input guard (the annotation is the contract).
+    if not isinstance(n, int) or isinstance(n, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueError(f"pl.split_aiv(n): n must be the integer 2, got {n!r}")
     if n != 2:
         raise ValueError(f"pl.split_aiv(n): n must be the integer 2 (the two AIV lanes), got {n}")
-    if not isinstance(mode, _ir.SplitMode):
+    if type(mode) is not _ir.SplitMode:
         raise ValueError(f"pl.split_aiv(mode=...): mode must be a pl.SplitMode, got {mode!r}")
     return SplitAivContext(n=n, mode=mode)
 

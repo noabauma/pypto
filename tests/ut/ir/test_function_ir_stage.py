@@ -54,7 +54,7 @@ def test_function_stage_participates_in_structural_identity():
     buffer = _function(ir.FunctionIRStage.Buffer)
     assert not ir.structural_equal(functional, buffer, enable_auto_mapping=True)
     assert ir.structural_hash(functional) != ir.structural_hash(buffer)
-    with pytest.raises(ValueError, match="FunctionIRStage mismatch"):
+    with pytest.raises(ValueError, match=r"root\.ir_stage"):
         ir.assert_structural_equal(functional, buffer, enable_auto_mapping=True)
 
 
@@ -100,8 +100,8 @@ def test_serialized_function_rejects_invalid_present_stage(encoded):
 @pytest.mark.parametrize("runtime_binding", [False, True])
 def test_generic_mutator_rebuild_preserves_stage_and_runtime_binding(stage, runtime_binding):
     class ReplaceConstant(ir.IRMutator):
-        def visit_const_int(self, constant):
-            return ir.ConstInt(2, constant.dtype, constant.span)
+        def visit_const_int(self, op):
+            return ir.ConstInt(2, op.dtype, op.span)
 
     original = _function(stage, runtime_binding)
     changed = ReplaceConstant().visit_function(original)
