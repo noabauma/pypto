@@ -192,6 +192,18 @@ class KernelCompiler:
         if runtime_name is not None:
             includes.extend(self.get_kernel_include_dirs(runtime_name))
         includes.extend(extra_include_dirs or [])
+        # Last, and only last: these complete the `aicore/aicore.h` chain, whose
+        # tail `#include "inner_kernel.h"` is per-arch and per-variant. They rank
+        # below the call site's own dirs because `src/common/task_interface` also
+        # holds a host `tensor.h`, and a kernel's `#include "tensor.h"` means the
+        # device-side header the call site put on the path.
+        includes.extend(self.sdk.get_incore_fallback_include_dirs())
+        # The generated kernel's TraCR marker bodies sit behind `#ifdef
+        # ENABLE_TRACR` while their `#include` is unconditional, so without this
+        # define the kernel still compiles and simply emits no markers. Mirrors
+        # `simpler_setup.KernelCompiler.compile_incore`, which this path no
+        # longer delegates to.
+        tracr_defines = ["-DENABLE_TRACR"] if os.getenv("BUILD_TRACR", "OFF") == "ON" else []
         with tempfile.TemporaryDirectory(prefix="pypto-incore-", dir=build_dir) as directory:
             output = Path(directory).absolute() / ("kernel.so" if simulation else "kernel.o")
             cmd = [
@@ -199,6 +211,7 @@ class KernelCompiler:
                 *toolchain.get_compile_flags(core_type=core_type),
                 *self._sanitizer_flags(toolchain),
                 *self._include_flags(includes),
+                *tracr_defines,
                 "-o",
                 str(output),
                 str(compiler_visible_path(source)),
