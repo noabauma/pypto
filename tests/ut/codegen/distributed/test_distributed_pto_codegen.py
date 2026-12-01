@@ -250,7 +250,7 @@ def test_wait_emits_an_arrow_head_when_the_sender_is_derivable():
         )
         i64 = trunc.split("arith.trunci")[1].split(":")[0].strip()
         load = next(
-            line for line in mlir.splitlines() if line.strip().startswith(f"{i64} = pto.load_scalar")
+            line for line in mlir.splitlines() if line.strip().startswith(f"{i64} = pto.load ")
         )
         # Drop the result name and the loc: what identifies the slot is the
         # operand form, and the two loads carry the notify's and the wait's

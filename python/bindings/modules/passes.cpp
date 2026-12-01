@@ -181,7 +181,10 @@ void BindPass(nb::module_& m) {
              "Writable SIMT Tiles have dedicated initialized output storage")
       .value("SimtSpecialized", IRProperty::SimtSpecialized, "SIMT helper resources match their launches")
       .value("AsyncHandleProvenance", IRProperty::AsyncHandleProvenance,
-             "Distributed async events and sessions trace to matching SSA definitions");
+             "Distributed async events and sessions trace to matching SSA definitions")
+      .value("ClosedTypeSymbols", IRProperty::ClosedTypeSymbols, "Function signature symbols are bound")
+      .value("RuntimeScopeLifetimeValid", IRProperty::RuntimeScopeLifetimeValid,
+             "Tensor uses respect materialized runtime scope lifetimes");
 
   // Bind IRPropertySet
   auto ir_property_set = nb::class_<IRPropertySet>(passes, "IRPropertySet", "A set of IR properties");
@@ -399,6 +402,8 @@ void BindPass(nb::module_& m) {
           "get_backend", [](const PassContext& ctx) -> const backend::Backend* { return ctx.GetBackend(); },
           nb::rv_policy::reference,
           "Get the configured backend for operator queries; does not bind a new target")
+      .def("try_get_backend", &PassContext::TryGetBackend, nb::rv_policy::reference,
+           "Get the configured backend, or None if no target has been selected")
       .def("get_memory_planner", &PassContext::GetMemoryPlanner,
            "Get the memory planner selection for this context")
       .def("get_enable_pypto_l0c_double_buffer", &PassContext::GetEnablePyptoL0cDoubleBuffer,

@@ -20,7 +20,10 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_kernel_abi.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
+#include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/buffer_axis_recipes.h"
 #include "pypto/backend/common/buffer_conversion_recipes.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
@@ -214,8 +217,6 @@ class BufferFunctionDetector : public ir::IRVisitor {
 // representation verifier separately owns SSA, dominance, and op contracts.
 class BufferEmissionPreflight : public ir::IRVisitor {
  public:
-  bool uses_spmd_blocks = false;
-  bool uses_spmd_subblock = false;
   explicit BufferEmissionPreflight(ir::FunctionPtr function, bool conversion_supported)
       : function_(std::move(function)), conversion_supported_(conversion_supported) {
     for (size_t i = 0; i < function_->params_.size(); ++i) {
@@ -372,8 +373,6 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   }
 
   void VisitExpr_(const ir::CallPtr& call) override {
-    uses_spmd_blocks |= ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num");
-    uses_spmd_subblock |= ir::IsOp(call, "buffer.get_subblock_idx");
     if (backend::FindBufferConversionRecipe(call->op_->name_) ||
         backend::FindBufferIndexedRecipe(call->op_->name_)) {
       CHECK_SPAN(conversion_supported_, call->span_)
@@ -464,7 +463,9 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
         << "Direct Buffer IR codegen currently supports only scalar and ordinary GM tensor parameters; "
            "the device buffer-parameter ABI is not yet implemented";
   }
-  BufferEmissionPreflight preflight(func, GetBackendHandler()->GetPtoTargetArch() == "a2a3");
+  const auto* buffer_ir = backend_->GetExtension<backend::AscendBufferIrSpec>();
+  BufferEmissionPreflight preflight(func,
+                                    buffer_ir != nullptr && buffer_ir->supports_conversion_and_indexed_ops);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/true, {});
@@ -488,8 +489,8 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
       stream_ << GetTypeString(As<ir::ScalarType>(param->GetType())->dtype_);
     }
   }
-  // The wrapper supplies SPMD identities after all user parameters. Detect
-  // these scalar queries during preflight, without legacy storage discovery.
+  // The wrapper supplies SPMD identities after all user parameters.
+  const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
   bool has_parameters = !parameters.abi_order.empty();
   const auto append_identity = [&](std::string& binding, const char* name) {
     binding = std::string("%") + name;
@@ -498,11 +499,11 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
     stream_ << binding << ": i32";
     has_parameters = true;
   };
-  if (preflight.uses_spmd_blocks) {
+  if (abi.uses_spmd_block_ops) {
     append_identity(fs_.spmd_block_idx_arg, "__pypto_spmd_block_idx");
     append_identity(fs_.spmd_block_num_arg, "__pypto_spmd_block_num");
   }
-  if (preflight.uses_spmd_subblock) {
+  if (abi.uses_subblock_param) {
     append_identity(fs_.spmd_subblock_idx_arg, "__pypto_spmd_subblock_idx");
   }
   // Reserve every ABI name before assigning view names.
@@ -697,7 +698,8 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     if (accumulate) inputs.insert(inputs.begin(), call->args_[2]);
     Emit(std::string(accumulate ? "pto.tmatmul.acc " : "pto.tmatmul ") +
          BufferInsOutsClause(inputs, call->args_[2]) +
-         FormatMatmulTf32Attr(call, GetBackendHandler()->GetPtoTargetArch()));
+         FormatMatmulTf32Attr(
+             call, backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch));
   } else if (ir::IsOp(call, "buffer.extract")) {
     const std::string row = EmitArithOperand(call->args_[1], "index");
     const std::string col = EmitArithOperand(call->args_[2], "index");

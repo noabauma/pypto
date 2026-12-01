@@ -1,61 +1,99 @@
-# BackendHandler: principled backend dispatch
+# Backend extensions and BackendHandler
 
-> Tracking: [issue #948](https://github.com/hw-native-sys/pypto/issues/948)
+> Tracking issue [#948](https://github.com/hw-native-sys/pypto/issues/948)
 
-## Why
+## Backend layers
 
-Earlier revisions of PyPTO branched on `backend::BackendType` directly inside
-passes and codegen:
+The common `Backend` owns registered operator rules and identifies the
+architecture family through `GetArchFamily()`. `Backend910` and `Backend950`
+both return `"ascend"` and keep their serialized type names `"910"` and
+`"950"`. An architecture can register immutable, typed extensions during
+backend construction. Each extension must outlive its backend.
+`GetExtension<T>()` returns a pointer or `nullptr`, while
+`RequireExtension<T>()` returns a reference or raises `ValueError` naming
+the target, family, and missing type.
 
-```cpp
-if (backend::GetBackendType() != backend::BackendType::Ascend910) { ... }
-```
+The Ascend layer defines `AscendTargetSpec` in `backend/ascend/` and shares
+one immutable spec per target. The op rules and extensions are available
+through `PassContext::GetBackend()`. `PassContext::TryGetBackend()` returns
+`nullptr` when no target is configured.
 
-Every new backend therefore required hunting for these scattered conditionals
-and adding another arm to each. `BackendHandler` replaces every such branch
-with a single virtual call so that adding a new backend is a self-contained
-change.
+`BackendHandler` is the legacy dispatch interface. `Backend910` and
+`Backend950` expose the `Ascend910Handler` and `Ascend950Handler` singletons
+through `GetHandler()`. Existing pass callers use
+`PassContext::GetBackendHandler()`. The 40 business virtual methods are frozen.
+New backend behavior belongs in an architecture-specific extension or a
+registered op rule. The `check-backend-boundaries` hook enforces the freeze,
+the common backend include boundary, and the exact per-file count of
+remaining direct target checks.
 
-## What
+## Choosing where a backend contract belongs
 
-`BackendHandler` (`include/pypto/backend/common/backend_handler.h`) is an
-abstract interface that names every behavioural difference between backends.
-Each `Backend` subclass owns a singleton `BackendHandler` subclass and exposes
-it through the new pure-virtual `Backend::GetHandler()`.
+1. Put rules for an individual operator in `BackendOpInfo`, alongside its registration.
+2. Give an optional feature or a domain subsystem its own read-only extension.
+   Register optional features only on the targets that implement them.
+3. Gate an entire lowering pass in `PopulateLoweringPasses`.
+4. Reserve `AscendTargetSpec` for core target identity. Its three parts are
+   `toolchain`, `kernel_abi`, and `memory`. Keep domain-specific workarounds with
+   their subsystem so the target spec never needs a general `quirks` field.
 
-```text
-                       ┌────────────────────────────┐
-        Pass / Codegen │  PassContext::Current()    │
-                       │     ->GetBackendHandler()  │
-                       └─────────────┬──────────────┘
-                                     │
-                                     ▼
-                       ┌────────────────────────────┐
-                       │  BackendConfig::GetBackend │
-                       │     ->GetHandler()         │
-                       └─────────────┬──────────────┘
-                                     │
-                                     ▼
-                ┌──────────────────────────────────────┐
-                │  Backend910 / Backend950 / ...       │
-                │     -> Ascend910Handler::Instance()  │
-                │     -> Ascend950Handler::Instance()  │
-                └──────────────────────────────────────┘
-```
+## Ascend extensions
 
-The `PassContext` accessor satisfies the `pass-context-config` rule: passes
-look up backend behaviour via the active `PassContext`, not by reaching out
-to global state.
+Both targets register the following contracts in `backend/ascend/`.
 
-## Interface
+- `AscendTargetSpec::toolchain` describes PTOAS invocation, the simulator and
+  launch API, explicit level-3 temporary scratch, and the precision selector.
+  `kernel_abi` owns the wrapper and lane-dispatch contract, including the runtime
+  subblock bridge and no-split dual-AIV dispatch. `memory` supplies GM access
+  granularity, L2 cache line size, and the innermost-dimension hint threshold.
+- `AscendL0Spec` supplies cube tiling constraints, accumulator alignment,
+  Mat scratch precision, and the calibrated `AscendL0CostModel`. The tile
+  chooser and physical allocator use the same L0C alignment rule.
+- `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
+  Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
+  and consumer-ring planners take this spec explicitly.
+- `sync::ResourceCatalog` supplies event, signal, and buffer-credit pools.
+  `sync::FindResourceCatalog(target)` looks up the catalog by its target name
+  across `GetBuiltInBackends()`, independently of the configured backend.
 
-| Method | Purpose | Ascend910 | Ascend950 |
-| ------ | ------- | --------- | --------- |
+For optional features, test `GetExtension<T>()` before reading the contract.
+A null result means the target does not support that feature.
+
+- **910** registers `AscendBufferIrSpec` for Buffer IR selection, conversion,
+  and indexed operations, and `AscendLocalSoftwarePipelineSpec` for runtime-bound loops.
+- **950** registers `AscendSimtSpec` for block dimensions, thread limits, and
+  register tiers, `AscendRegSpec` for RegScope, VF, and legal register types,
+  `AscendUrmaSpec` for descriptor scratch, and `AscendMxSpec` for scale addressing.
+
+The architecture-neutral `HardwareLoopCapability` lives in `backend/common/`.
+`PassContext::GetHardwareLoopProfile()` returns its profile when registered.
+Both built-in targets currently use the default unsupported profile.
+
+## Ascend kernel ABI
+
+`AscendTargetSpec` holds the PTOAS target and flags, simulator platform,
+launch API, and target-specific kernel ABI choices. The corresponding handler
+getters read the same specs.
+
+`AnalyzeAscendKernelAbi(func, backend)` walks the function body once and
+reports the hidden parameters and wrapper adjustments. PTO codegen and the
+Python wrapper use the same result to agree on which arguments to append
+after the user-derived arguments. The order is raw dispatch args, the SDMA
+workspace, the L2 alias offset, and SPMD block and subblock identity. On
+`Backend910`, bypassing loads use the runtime L2 alias offset, and eligible
+split AIV FIFO calls use the runtime lane. On `Backend950`, the wrapper strips
+the PTOAS single-lane prologue guard for dual-dispatched AIV kernels that
+read the runtime lane.
+
+## Legacy handler interface
+
+| Method | Purpose | `Backend910` | `Backend950` |
+| ------ | ------- | ------------ | ------------ |
 | `GetPtoTargetArch()` | `module attributes {pto.target_arch = "..."}` | `"a2a3"` | `"a5"` |
 | `GetSyncResourceCatalog()` | Immutable [synchronization resource facts](01-sync_resources.md) owned by this backend | A2/A3 pools | A5 pools |
 | `GetLaunchSpecCoreCountMethod()` | runtime API name for the logical block count on `launch_spec` | `"set_block_num"` | `"set_block_num"` |
 | `GetDefaultSimPlatform()` | default simulator platform | `"a2a3sim"` | `"a5sim"` |
-| `GetExtraPtoasFlags()` | extra ptoas flags | `[]` | `["--pto-arch", "a5"]` |
+| `GetExtraPtoasFlags()` | extra ptoas flags | `["--pto-arch", "a3"]` | `["--pto-arch", "a5"]` |
 | `HonorsHighPrecisionAlgorithm()` | PTO-ISA selects a distinct algorithm from the `precisionType` attribute that `high_precision=True` emits; when false, both PTO emitters (Tile op callbacks and Buffer IR) warn that the request is dropped | `false` | `true` |
 | `RequiresGMPipeBuffer()` | inject GM-backed pipe slot in `ExpandMixedKernel` | `true` | `false` |
 | `GetUrmaScatterScratchBytes()` (`get_urma_scatter_scratch_bytes()`) | per-dispatch GM scratch size in bytes for URMA Scatter descriptors | `0` | `4608` |
@@ -164,7 +202,8 @@ cost-model parameters remain separate from capacity.
 ## Adding a new backend
 
 1. Create `Backend<Arch>` in `src/backend/<arch>/backend_<arch>.cpp` (subclass
-   `Backend`). Add the source to `CMakeLists.txt`.
+   `Backend`). Add the source to `CMakeLists.txt`. Implement `GetArchFamily()`
+   and register the extension instances during construction.
 2. Implement `Backend<Arch>Handler` in
    `src/backend/<arch>/backend_<arch>_handler.cpp` (subclass `BackendHandler`).
    Initialize its base with the owning backend reference, which must outlive the
@@ -173,33 +212,32 @@ cost-model parameters remain separate from capacity.
 3. Override `Backend<Arch>::GetHandler()` to return your handler singleton.
 4. Append the new backend to `BackendType` and to the factory switch in
    `src/backend/common/backend.cpp` (`GetBackendInstance` and
-   `BackendTypeToString`). Also add it to the backend list used by
-   `FindResourceCatalog` in `src/backend/common/sync_resources.cpp`, so target-string
-   queries reach the new handler's synchronization catalog.
+   `BackendTypeToString`). Include it in `GetBuiltInBackends()` in the same file and
+   register its `sync::ResourceCatalog` to enable target-name lookup.
 
-No pass or codegen file needs to change. Validate with
+Validate with
 `tests/ut/backend/test_backend_handler.py` plus the regression tests in
 `tests/ut/ir/transforms/` and `tests/ut/codegen/`.
 
 ## Python access
 
-The handler is also exposed through the Python bindings:
+Pass an explicit backend to analyze an Ascend function independently of the
+global configuration. Omitting the backend uses the configured target.
+`try_get_backend()` returns `None` before target selection.
 
 ```python
-from pypto.pypto_core import backend as _backend_core
+from pypto.pypto_core import backend, passes
 
-# When global config has been set:
-handler = _backend_core.get_handler()
+target = backend.get_backend_instance(backend.BackendType.Ascend950)
+target.get_arch_family()  # "ascend"
+target.get_type_name()   # "950"
+target.get_handler().get_pto_target_arch()  # "a5"
 
-# When the caller already knows the desired backend:
-handler = _backend_core.get_backend_instance(BackendType.Ascend950).get_handler()
+ctx = passes.PassContext([])
+configured = ctx.try_get_backend()
 
-handler.get_pto_target_arch()             # "a2a3" or "a5"
-handler.requires_runtime_subblock_bridge()  # bool
-handler.supports_local_pipe_depth()       # True on A2/A3, False on A5
-handler.get_extra_ptoas_flags()           # list[str]
+# func is an ir.Function, for example from a lowered program.
+abi = backend.analyze_ascend_kernel_abi(func, backend=target)
+abi.uses_subblock_param
+abi.needs_runtime_aiv_lane_prologue_strip
 ```
-
-The runtime layer (`pypto.runtime.runner`, `pypto.ir.compiled_program`,
-`pypto.backend.pto_backend`) consumes these accessors instead of branching on
-`BackendType`, mirroring the C++ refactor.
